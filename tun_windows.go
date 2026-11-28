@@ -225,7 +225,7 @@ func (t *NativeTun) Start() error {
 	}
 	err = windnsapi.FlushResolverCache()
 	if err != nil {
-		return err
+		return E.Cause(err, "flush DNS cache")
 	}
 	if t.options.StrictRoute {
 		major, _, _ := windows.RtlGetNtVersionNumbers()
@@ -259,7 +259,7 @@ func (t *NativeTun) Start() error {
 
 		processAppID, err := winsys.GetCurrentProcessAppID()
 		if err != nil {
-			return err
+			return E.Cause(err, "get process app id")
 		}
 		defer winsys.FwpmFreeMemory0(unsafe.Pointer(&processAppID))
 
@@ -371,7 +371,7 @@ func (t *NativeTun) Start() error {
 
 		netInterface, err := net.InterfaceByName(t.options.Name)
 		if err != nil {
-			return err
+			return E.Cause(err, "find TUN interface")
 		}
 
 		tunCondition := make([]winsys.FWPM_FILTER_CONDITION0, 1)
@@ -779,7 +779,7 @@ func addRouteList(luid winipcfg.LUID, destinations []netip.Prefix, gateway4 neti
 		}
 		err = row.Create()
 		if err != nil {
-			return err
+			return E.Cause(err, "add route ", destination)
 		}
 	}
 	return nil
