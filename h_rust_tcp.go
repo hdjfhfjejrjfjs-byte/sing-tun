@@ -1,12 +1,219 @@
 package tun
 
+/*
+#include "hiddify_rs.h"
+*/
+import "C"
+
 import (
+	"encoding/binary"
+	"runtime"
 	"time"
+	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// Mirrors net/ipv4/tcp_cong.c and the congestion control core of net/ipv4/tcp_input.c.
+// =========================================================================
+// 1. Hierarchical Timing Wheel (replaces stack_go_wheel.go)
+// =========================================================================
+
+const (
+	goWheelTick          = int64(time.Millisecond)
+	goWheelLevel0Slots   = 128
+	goWheelLevel1Slots   = 64
+	goWheelLevel1Ticks   = goWheelLevel0Slots
+	goWheelRotationTicks = goWheelLevel1Slots * goWheelLevel1Ticks
+)
+
+var rsWheelScheduledSentinel *goWheelNode
+
+type goWheelNode struct {
+	id       uint64
+	slot     **goWheelNode
+	deadline int64
+	expire   func(now int64)
+}
+
+type rsWheelCore struct {
+	h C.uintptr_t
+}
+
+func freeWheelCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_tun_wheel_free(h)
+	}
+}
+
+type goWheel struct {
+	core        *rsWheelCore
+	currentTick int64
+	nextID      uint64
+	byID        map[uint64]*goWheelNode
+}
+
+func (w *goWheel) ensureCore() *rsWheelCore {
+	if w.core == nil {
+		h := C.hiddify_tun_wheel_new(C.int64_t(w.currentTick))
+		c := &rsWheelCore{h: h}
+		runtime.AddCleanup(c, freeWheelCore, h)
+		w.core = c
+		w.byID = make(map[uint64]*goWheelNode)
+	}
+	return w.core
+}
+
+func (w *goWheel) schedule(node *goWheelNode, deadline int64) {
+	c := w.ensureCore()
+	if node.id == 0 {
+		w.nextID++
+		node.id = w.nextID
+	}
+	node.deadline = deadline
+	node.slot = &rsWheelScheduledSentinel
+	w.byID[node.id] = node
+	C.hiddify_tun_wheel_schedule(c.h, C.uint64_t(node.id), C.int64_t(deadline))
+	runtime.KeepAlive(c)
+}
+
+func (w *goWheel) cancel(node *goWheelNode) {
+	if node.slot == nil || w.core == nil {
+		return
+	}
+	node.slot = nil
+	delete(w.byID, node.id)
+	C.hiddify_tun_wheel_cancel(w.core.h, C.uint64_t(node.id))
+	runtime.KeepAlive(w.core)
+}
+
+func (w *goWheel) advance(now int64) {
+	c := w.ensureCore()
+	var outIDs C.HiddifyBuf
+	w.currentTick = int64(C.hiddify_tun_wheel_advance(c.h, C.int64_t(now), &outIDs))
+	runtime.KeepAlive(c)
+	raw := rsTunTakeBytes(outIDs)
+	for off := 0; off+8 <= len(raw); off += 8 {
+		id := binary.LittleEndian.Uint64(raw[off : off+8])
+		node := w.byID[id]
+		if node != nil {
+			delete(w.byID, id)
+			node.slot = nil
+			node.expire(now)
+		}
+	}
+}
+
+func (w *goWheel) nextDeadline() (int64, bool) {
+	if w.core == nil || len(w.byID) == 0 {
+		return 0, false
+	}
+	var dl C.int64_t
+	ok := C.hiddify_tun_wheel_next_deadline(w.core.h, &dl) != 0
+	runtime.KeepAlive(w.core)
+	return int64(dl), ok
+}
+
+// =========================================================================
+// 2. OOO RangeSet (replaces goRangeSet in stack_go_ring.go)
+// =========================================================================
+
+type rsRangeSetCore struct {
+	h C.uintptr_t
+}
+
+func freeRangeSetCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_tun_rangeset_free(h)
+	}
+}
+
+type goRangeSet struct {
+	core  *rsRangeSetCore
+	count int
+}
+
+func (s *goRangeSet) ensureCore() *rsRangeSetCore {
+	if s.core == nil {
+		h := C.hiddify_tun_rangeset_new()
+		c := &rsRangeSetCore{h: h}
+		runtime.AddCleanup(c, freeRangeSetCore, h)
+		s.core = c
+	}
+	return s.core
+}
+
+func (s *goRangeSet) insert(start uint64, end uint64, fin bool) bool {
+	c := s.ensureCore()
+	var f C.uint8_t
+	if fin {
+		f = 1
+	}
+	ok := C.hiddify_tun_rangeset_insert(c.h, C.uint64_t(start), C.uint64_t(end), f) != 0
+	s.count = int(C.hiddify_tun_rangeset_count(c.h))
+	runtime.KeepAlive(c)
+	return ok
+}
+
+func (s *goRangeSet) first() (goRange, bool) {
+	if s.core == nil || s.count == 0 {
+		return goRange{}, false
+	}
+	var out C.CTunOooRange
+	ok := C.hiddify_tun_rangeset_first(s.core.h, &out) != 0
+	runtime.KeepAlive(s.core)
+	if !ok {
+		return goRange{}, false
+	}
+	return goRange{start: uint64(out.start), end: uint64(out.end), fin: out.fin != 0}, true
+}
+
+func (s *goRangeSet) removeBelow(offset uint64) {
+	if s.core == nil || s.count == 0 {
+		return
+	}
+	C.hiddify_tun_rangeset_remove_below(s.core.h, C.uint64_t(offset))
+	s.count = int(C.hiddify_tun_rangeset_count(s.core.h))
+	runtime.KeepAlive(s.core)
+}
+
+func (s *goRangeSet) overlap(start uint64, end uint64) (uint64, uint64, bool) {
+	if s.core == nil || s.count == 0 {
+		return 0, 0, false
+	}
+	var os, oe C.uint64_t
+	ok := C.hiddify_tun_rangeset_overlap(s.core.h, C.uint64_t(start), C.uint64_t(end), &os, &oe) != 0
+	runtime.KeepAlive(s.core)
+	return uint64(os), uint64(oe), ok
+}
+
+func (s *goRangeSet) bytes() uint64 {
+	if s.core == nil || s.count == 0 {
+		return 0
+	}
+	n := uint64(C.hiddify_tun_rangeset_bytes(s.core.h))
+	runtime.KeepAlive(s.core)
+	return n
+}
+
+func (s *goRangeSet) blocks(out *[goMaxSackBlocks]goSackBlock, base int) int {
+	if s.core == nil || s.count == 0 {
+		return base
+	}
+	var cBlocks [goMaxSackBlocks]C.CTunSackBlock
+	for i := 0; i < base && i < goMaxSackBlocks; i++ {
+		cBlocks[i] = C.CTunSackBlock{start: C.uint64_t(out[i].start), end: C.uint64_t(out[i].end)}
+	}
+	emitted := int(C.hiddify_tun_rangeset_blocks(s.core.h, &cBlocks[0], C.size_t(base)))
+	runtime.KeepAlive(s.core)
+	for i := base; i < emitted && i < goMaxSackBlocks; i++ {
+		out[i] = goSackBlock{start: uint64(cBlocks[i].start), end: uint64(cBlocks[i].end)}
+	}
+	return emitted
+}
+
+// =========================================================================
+// 3. MinMax, Congestion Control Core, PRR & Pacing (replaces stack_go_tcp_cong.go)
+// =========================================================================
 
 const (
 	goCongestionOpen uint8 = iota
@@ -283,27 +490,23 @@ func (e *goEngine) reduceWindow(conn *GoConn, newlyAckedSacked uint32, newlyLost
 	if newlyAckedSacked == 0 || conn.priorCongestionWindow == 0 {
 		return
 	}
-	inFlight := conn.flight.inFlight()
 	conn.reductionDelivered += newlyAckedSacked
-	out := conn.reductionOut()
-	var sendCount int64
-	delta := int64(conn.slowStartThreshold) - int64(inFlight)
-	if delta < 0 {
-		dividend := uint64(conn.slowStartThreshold)*uint64(conn.reductionDelivered) + uint64(conn.priorCongestionWindow) - 1
-		sendCount = int64(dividend/uint64(conn.priorCongestionWindow)) - int64(out)
-	} else {
-		sendCount = max(int64(conn.reductionDelivered)-int64(out), int64(newlyAckedSacked))
-		if flags&goAckUnackedAdvanced != 0 && newlyLost == 0 {
-			sendCount++
-		}
-		sendCount = min(delta, sendCount)
+	var unackedAdv C.uint8_t
+	if flags&goAckUnackedAdvanced != 0 {
+		unackedAdv = 1
 	}
-	if out == 0 {
-		sendCount = max(sendCount, 1)
-	} else {
-		sendCount = max(sendCount, 0)
-	}
-	conn.setCongestionWindow(inFlight + uint32(sendCount))
+	cwnd := uint32(C.hiddify_tun_prr_reduce(
+		C.uint32_t(conn.flight.inFlight()),
+		C.uint32_t(conn.slowStartThreshold),
+		C.uint32_t(conn.priorCongestionWindow),
+		C.uint32_t(conn.reductionDelivered),
+		C.uint32_t(conn.reductionOut()),
+		C.uint32_t(newlyAckedSacked),
+		C.uint32_t(newlyLost),
+		unackedAdv,
+		C.uint32_t(conn.congestionClamp),
+	))
+	conn.congestionWindow = cwnd
 }
 
 func (e *goEngine) endWindowReduction(conn *GoConn) {
@@ -543,16 +746,13 @@ func (e *goEngine) congestionControl(conn *GoConn, ackedSacked uint32, flags goA
 }
 
 func (e *goEngine) updatePacingRate(conn *GoConn) {
-	rate := uint64(conn.effectiveMSS.Load()) * (uint64(time.Second/time.Microsecond) / 100)
-	if conn.congestionWindow < conn.slowStartThreshold/2 {
-		rate *= goPacingSlowStartRatio
-	} else {
-		rate *= goPacingAvoidanceRatio
-	}
-	rate *= uint64(max(conn.congestionWindow, conn.flight.packetsOut))
-	if conn.smoothedRoundTrip > 0 {
-		rate /= uint64(conn.smoothedRoundTrip)
-	}
+	rate := uint64(C.hiddify_tun_pacing_rate(
+		C.uint32_t(conn.effectiveMSS.Load()),
+		C.uint32_t(conn.congestionWindow),
+		C.uint32_t(conn.slowStartThreshold),
+		C.uint32_t(conn.flight.packetsOut),
+		C.int64_t(conn.smoothedRoundTrip),
+	))
 	conn.pacingRate.Store(rate)
 }
 
@@ -620,72 +820,262 @@ func (e *goEngine) applicationLimitedWindow(conn *GoConn, now int64) {
 	conn.congestionWindowStamp = now
 }
 
-type goMinMaxSample struct {
-	time  uint32
-	value uint32
-}
-
-// Mirrors lib/win_minmax.c.
 type goMinMax struct {
-	samples [3]goMinMaxSample
+	raw C.CTunMinMax
 }
 
 func (m *goMinMax) get() uint32 {
-	return m.samples[0].value
+	return uint32(m.raw.samples[0].value)
 }
 
-func (m *goMinMax) reset(time uint32, value uint32) uint32 {
-	sample := goMinMaxSample{time: time, value: value}
-	m.samples[0] = sample
-	m.samples[1] = sample
-	m.samples[2] = sample
-	return value
+func (m *goMinMax) reset(t uint32, value uint32) uint32 {
+	return uint32(C.hiddify_tun_minmax_reset(&m.raw, C.uint32_t(t), C.uint32_t(value)))
 }
 
-func (m *goMinMax) subwindowUpdate(window uint32, sample goMinMaxSample) uint32 {
-	dt := sample.time - m.samples[0].time
-	if dt > window {
-		m.samples[0] = m.samples[1]
-		m.samples[1] = m.samples[2]
-		m.samples[2] = sample
-		if sample.time-m.samples[0].time > window {
-			m.samples[0] = m.samples[1]
-			m.samples[1] = m.samples[2]
-			m.samples[2] = sample
+func (m *goMinMax) runningMax(window uint32, t uint32, value uint32) uint32 {
+	return uint32(C.hiddify_tun_minmax_running_max(&m.raw, C.uint32_t(window), C.uint32_t(t), C.uint32_t(value)))
+}
+
+func (m *goMinMax) runningMin(window uint32, t uint32, value uint32) uint32 {
+	return uint32(C.hiddify_tun_minmax_running_min(&m.raw, C.uint32_t(window), C.uint32_t(t), C.uint32_t(value)))
+}
+
+// =========================================================================
+// 4. Rust-backed TCP CUBIC (replaces stack_go_tcp_cubic.go)
+// =========================================================================
+
+type rsCubicCore struct {
+	h C.uintptr_t
+}
+
+func freeCubicCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_tun_cubic_free(h)
+	}
+}
+
+func goCubicInit(c *GoConn) {
+	h := C.hiddify_tun_cubic_new(C.int64_t(c.engine.coarseTime.Load()), C.uint64_t(c.sentTail.Load()))
+	core := &rsCubicCore{h: h}
+	runtime.AddCleanup(core, freeCubicCore, h)
+	c.congestionPrivate = core
+}
+
+func goCubicTxStart(c *GoConn, idleNanos int64) {
+	core := c.congestionPrivate.(*rsCubicCore)
+	C.hiddify_tun_cubic_tx_start(core.h, C.int64_t(c.engine.coarseTime.Load()), C.int64_t(idleNanos))
+	runtime.KeepAlive(core)
+}
+
+func goCubicCongAvoid(c *GoConn, acked uint32) {
+	core := c.congestionPrivate.(*rsCubicCore)
+	if !c.isWindowLimited() {
+		return
+	}
+	if c.inSlowStart() {
+		acked = c.slowStart(acked)
+		if acked == 0 {
+			return
 		}
-	} else if m.samples[1].time == m.samples[0].time && dt > window/4 {
-		m.samples[2] = sample
-		m.samples[1] = sample
-	} else if m.samples[2].time == m.samples[1].time && dt > window/2 {
-		m.samples[2] = sample
 	}
-	return m.samples[0].value
+	count := uint32(C.hiddify_tun_cubic_update(core.h, C.int64_t(c.engine.coarseTime.Load()), C.uint32_t(c.congestionWindow), C.uint32_t(acked)))
+	runtime.KeepAlive(core)
+	c.congAvoidAI(count, acked)
 }
 
-func (m *goMinMax) runningMax(window uint32, time uint32, value uint32) uint32 {
-	sample := goMinMaxSample{time: time, value: value}
-	if value >= m.samples[0].value || time-m.samples[2].time > window {
-		return m.reset(time, value)
-	}
-	if value >= m.samples[1].value {
-		m.samples[2] = sample
-		m.samples[1] = sample
-	} else if value >= m.samples[2].value {
-		m.samples[2] = sample
-	}
-	return m.subwindowUpdate(window, sample)
+func goCubicSlowStartThreshold(c *GoConn) uint32 {
+	core := c.congestionPrivate.(*rsCubicCore)
+	res := uint32(C.hiddify_tun_cubic_ssthresh(core.h, C.uint32_t(c.congestionWindow)))
+	runtime.KeepAlive(core)
+	return res
 }
 
-func (m *goMinMax) runningMin(window uint32, time uint32, value uint32) uint32 {
-	sample := goMinMaxSample{time: time, value: value}
-	if value <= m.samples[0].value || time-m.samples[2].time > window {
-		return m.reset(time, value)
+func goCubicSetState(c *GoConn, newState uint8) {
+	core := c.congestionPrivate.(*rsCubicCore)
+	C.hiddify_tun_cubic_set_state(core.h, C.uint8_t(newState), C.int64_t(c.engine.coarseTime.Load()), C.uint64_t(c.sentTail.Load()))
+	runtime.KeepAlive(core)
+}
+
+func goCubicHystartAckDelay(c *GoConn) uint32 {
+	rate := c.pacingRate.Load()
+	if rate == 0 {
+		return 0
 	}
-	if value <= m.samples[1].value {
-		m.samples[2] = sample
-		m.samples[1] = sample
-	} else if value <= m.samples[2].value {
-		m.samples[2] = sample
+	return uint32(min(uint64(time.Second/time.Microsecond)/1000, uint64(c.gsoMaxSize(c.effectiveMSS.Load()))*4*uint64(time.Second/time.Microsecond)/rate))
+}
+
+func goCubicAcked(c *GoConn, sample *goAckSample) {
+	core := c.congestionPrivate.(*rsCubicCore)
+	var inSS, pacing C.uint8_t
+	if c.inSlowStart() {
+		inSS = 1
 	}
-	return m.subwindowUpdate(window, sample)
+	if c.congestion.pacing {
+		pacing = 1
+	}
+	var newSS C.uint32_t
+	if C.hiddify_tun_cubic_acked(
+		core.h,
+		C.int64_t(c.engine.coarseTime.Load()),
+		C.int64_t(sample.roundTripMicros),
+		C.uint64_t(c.sendUnacked.Load()),
+		C.uint64_t(c.sentTail.Load()),
+		C.uint32_t(c.congestionWindow),
+		inSS,
+		pacing,
+		C.uint32_t(goCubicHystartAckDelay(c)),
+		&newSS,
+	) != 0 {
+		c.slowStartThreshold = uint32(newSS)
+	}
+	runtime.KeepAlive(core)
+}
+
+var goCubicOps = goCongestionOps{
+	name:               "cubic",
+	init:               goCubicInit,
+	slowStartThreshold: goCubicSlowStartThreshold,
+	congAvoid:          goCubicCongAvoid,
+	setState:           goCubicSetState,
+	undoWindow:         goRenoUndoWindow,
+	windowEventTxStart: goCubicTxStart,
+	packetsAcked:       goCubicAcked,
+}
+
+// =========================================================================
+// 5. Rust-backed TCP BBRv1 (replaces stack_go_tcp_bbr.go)
+// =========================================================================
+
+type rsBbrCore struct {
+	h C.uintptr_t
+}
+
+func freeBbrCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_tun_bbr_free(h)
+	}
+}
+
+func bbrCtxFromConn(c *GoConn) C.CTunBbrConnCtx {
+	return C.CTunBbrConnCtx{
+		now_ns:            C.int64_t(c.engine.coarseTime.Load()),
+		delivered_time_ns: C.int64_t(c.deliveredTime),
+		pacing_stamp_ns:   C.int64_t(c.pacingStamp.Load()),
+		pacing_rate:       C.uint64_t(c.pacingRate.Load()),
+		effective_mss:     C.uint32_t(c.effectiveMSS.Load()),
+		smoothed_rtt_us:   C.int64_t(c.smoothedRoundTrip),
+		cwnd:              C.uint32_t(c.congestionWindow),
+		cwnd_clamp:        C.uint32_t(c.congestionClamp),
+		ssthresh:          C.uint32_t(c.slowStartThreshold),
+		delivered:         C.uint32_t(c.delivered),
+		lost:              C.uint32_t(c.lost),
+		in_flight:         C.uint32_t(c.flight.inFlight()),
+		app_limited:       C.uint32_t(c.appLimited.Load()),
+		ca_state:          C.uint8_t(c.congestionState),
+	}
+}
+
+func bbrApplyCtxToConn(c *GoConn, ctx *C.CTunBbrConnCtx) {
+	c.pacingRate.Store(uint64(ctx.pacing_rate))
+	c.congestionWindow = uint32(ctx.cwnd)
+	c.slowStartThreshold = uint32(ctx.ssthresh)
+	if uint32(ctx.app_limited) != c.appLimited.Load() {
+		c.appLimited.Store(uint32(ctx.app_limited))
+	}
+}
+
+func goBBRInit(c *GoConn) {
+	ctx := bbrCtxFromConn(c)
+	h := C.hiddify_tun_bbr_new(&ctx, C.uint32_t(c.roundTripMin.get()))
+	bbrApplyCtxToConn(c, &ctx)
+	core := &rsBbrCore{h: h}
+	runtime.AddCleanup(core, freeBbrCore, h)
+	c.congestionPrivate = core
+}
+
+func goBBRMain(c *GoConn, _ goAckFlags, sample *goRateSample) {
+	core := c.congestionPrivate.(*rsBbrCore)
+	ctx := bbrCtxFromConn(c)
+	var appLim, ackDel C.uint8_t
+	if sample.appLimited {
+		appLim = 1
+	}
+	if sample.ackDelayed {
+		ackDel = 1
+	}
+	cs := C.CTunBbrRateSample{
+		prior_delivered: C.uint32_t(sample.priorDelivered),
+		delivered:       C.int64_t(sample.delivered),
+		interval_us:     C.int64_t(sample.intervalMicros),
+		rtt_us:          C.int64_t(sample.roundTripMicros),
+		losses:          C.uint32_t(sample.losses),
+		acked_sacked:    C.uint32_t(sample.ackedSacked),
+		prior_in_flight: C.uint32_t(sample.priorInFlight),
+		app_limited:     appLim,
+		ack_delayed:     ackDel,
+	}
+	C.hiddify_tun_bbr_main(core.h, &ctx, &cs)
+	runtime.KeepAlive(core)
+	bbrApplyCtxToConn(c, &ctx)
+}
+
+func goBBRTxStart(c *GoConn, _ int64) {
+	core := c.congestionPrivate.(*rsBbrCore)
+	ctx := bbrCtxFromConn(c)
+	C.hiddify_tun_bbr_tx_start(core.h, &ctx)
+	runtime.KeepAlive(core)
+	bbrApplyCtxToConn(c, &ctx)
+}
+
+func goBBRUndoWindow(c *GoConn) uint32 {
+	core := c.congestionPrivate.(*rsBbrCore)
+	ctx := bbrCtxFromConn(c)
+	res := uint32(C.hiddify_tun_bbr_undo_window(core.h, &ctx))
+	runtime.KeepAlive(core)
+	return res
+}
+
+func goBBRSlowStartThreshold(c *GoConn) uint32 {
+	core := c.congestionPrivate.(*rsBbrCore)
+	ctx := bbrCtxFromConn(c)
+	res := uint32(C.hiddify_tun_bbr_ssthresh(core.h, &ctx))
+	runtime.KeepAlive(core)
+	return res
+}
+
+func goBBRSetState(c *GoConn, newState uint8) {
+	core := c.congestionPrivate.(*rsBbrCore)
+	ctx := bbrCtxFromConn(c)
+	C.hiddify_tun_bbr_set_state(core.h, &ctx, C.uint8_t(newState))
+	runtime.KeepAlive(core)
+}
+
+func goBBRMinTSOSegments(c *GoConn) uint32 {
+	return uint32(C.hiddify_tun_bbr_min_tso_segs(C.uint64_t(c.pacingRate.Load())))
+}
+
+var goBBROps = goCongestionOps{
+	name:               "bbr",
+	init:               goBBRInit,
+	congControl:        goBBRMain,
+	undoWindow:         goBBRUndoWindow,
+	windowEventTxStart: goBBRTxStart,
+	slowStartThreshold: goBBRSlowStartThreshold,
+	minTSOSegments:     goBBRMinTSOSegments,
+	setState:           goBBRSetState,
+	pacing:             true,
+}
+
+func rsParseTimestampOption(options []byte) (uint32, uint32, bool) {
+	if len(options) == 0 {
+		return 0, 0, false
+	}
+	var val, ecr C.uint32_t
+	ok := C.hiddify_tun_parse_ts_opt(
+		(*C.uint8_t)(unsafe.Pointer(&options[0])),
+		C.size_t(len(options)),
+		&val,
+		&ecr,
+	) != 0
+	return uint32(val), uint32(ecr), ok
 }

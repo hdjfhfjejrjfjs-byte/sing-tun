@@ -422,29 +422,7 @@ func (e *goEngine) establishConn(conn *GoConn) {
 }
 
 func goParseTimestampOption(options []byte) (uint32, uint32, bool) {
-	for index := 0; index < len(options); {
-		switch options[index] {
-		case header.TCPOptionEOL:
-			return 0, 0, false
-		case header.TCPOptionNOP:
-			index++
-		case header.TCPOptionTS:
-			if index+header.TCPOptionTSLength > len(options) || options[index+1] != header.TCPOptionTSLength {
-				return 0, 0, false
-			}
-			return binary.BigEndian.Uint32(options[index+2:]), binary.BigEndian.Uint32(options[index+6:]), true
-		default:
-			if index+2 > len(options) {
-				return 0, 0, false
-			}
-			optionLength := int(options[index+1])
-			if optionLength < 2 || index+optionLength > len(options) {
-				return 0, 0, false
-			}
-			index += optionLength
-		}
-	}
-	return 0, 0, false
+	return rsParseTimestampOption(options) //H
 }
 
 type goRawSackBlock struct {
