@@ -820,35 +820,7 @@ func (c *GoConn) frameLayout(segment *goSegment) goFrameLayout {
 }
 
 func (c *GoConn) encodeHeaders(packet []byte, layout *goFrameLayout, segment *goSegment, control bool) uint16 {
-	tcpHdr := header.TCP(packet[layout.ipHeaderLength:])
-	receiveAck := c.receiveNextAck.Load()
-	edge := c.receiveEdge.Load()
-	var window uint16
-	if edge > receiveAck {
-		window = uint16(min((edge-receiveAck)>>c.localWindowShift, 0xffff))
-	}
-	if control {
-		c.sentEdge = max(c.sentEdge, edge)
-	} else if edge > c.dataSentEdge.Load() {
-		c.dataSentEdge.Store(edge)
-	}
-	tcpHdr.Encode(&header.TCPFields{
-		SrcPort:    c.local.Port,
-		DstPort:    c.peer.Port,
-		SeqNum:     uint32(uint64(c.sendISN) + segment.offset),
-		AckNum:     uint32(uint64(c.clientISN) + receiveAck),
-		DataOffset: uint8(layout.tcpHeaderLength),
-		Flags:      segment.flags,
-		WindowSize: window,
-	})
-	options := packet[layout.ipHeaderLength+header.TCPMinimumSize:]
-	if layout.timestampLength > 0 {
-		goEncodeTimestampOption(options, goTimestampAt(int64(time.Since(c.engine.epoch))), c.tsRecent.Load())
-	}
-	if len(layout.sackBlocks) > 0 {
-		goEncodeSackOption(options[layout.timestampLength:], layout.sackBlocks, c.clientISN)
-	}
-	return goEncodeNetworkHeader(packet, c.ipVersion, header.TCPProtocolNumber, c.local.Addr, c.peer.Addr, layout.tcpHeaderLength+segment.length, uint16(c.ident.Add(1)))
+	return c.rsEncodeTCPFrameHeaders(packet, layout, segment, control) //H
 }
 
 func goNetworkHeaderLength(ipVersion uint8) int {
@@ -859,28 +831,7 @@ func goNetworkHeaderLength(ipVersion uint8) int {
 }
 
 func goEncodeNetworkHeader(packet []byte, ipVersion uint8, protocol tcpip.TransportProtocolNumber, source netip.Addr, destination netip.Addr, transportLength int, ident uint16) uint16 {
-	if ipVersion == 4 {
-		ipHdr := header.IPv4(packet)
-		ipHdr.Encode(&header.IPv4Fields{
-			TotalLength: uint16(header.IPv4MinimumSize + transportLength),
-			ID:          ident,
-			TTL:         synthesizedTTL,
-			Protocol:    uint8(protocol),
-			SrcAddr:     source,
-			DstAddr:     destination,
-		})
-		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
-		return header.PseudoHeaderChecksum(protocol, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), uint16(transportLength))
-	}
-	ipHdr := header.IPv6(packet)
-	ipHdr.Encode(&header.IPv6Fields{
-		PayloadLength:     uint16(transportLength),
-		TransportProtocol: protocol,
-		HopLimit:          synthesizedTTL,
-		SrcAddr:           source,
-		DstAddr:           destination,
-	})
-	return header.PseudoHeaderChecksum(protocol, ipHdr.SourceAddressSlice(), ipHdr.DestinationAddressSlice(), uint16(transportLength))
+	return rsEncodeNetworkHeader(packet, ipVersion, protocol, source, destination, transportLength, ident) //H
 }
 
 func (c *GoConn) offloadMeta(tcpHdr header.TCP, pseudoSum uint16, layout *goFrameLayout, segment *goSegment) ForwardFrameMeta {
@@ -972,36 +923,7 @@ func goEncodeSackOption(options []byte, blocks []goSackBlock, base uint32) {
 }
 
 func (c *GoConn) buildHandshake(localMSS uint16, windowScale bool, sackPermitted bool, flags header.TCPFlags, ackNumber uint32) {
-	ipHeaderLength := goNetworkHeaderLength(c.ipVersion)
-	optionsStorage := c.handshakeImage[ipHeaderLength+header.TCPMinimumSize:]
-	optionsLength := header.EncodeMSSOption(uint32(localMSS), optionsStorage)
-	if windowScale {
-		optionsLength += header.EncodeWSOption(int(c.localWindowShift), optionsStorage[optionsLength:])
-	}
-	if sackPermitted {
-		optionsLength += header.EncodeSACKPermittedOption(optionsStorage[optionsLength:])
-	}
-	if c.timestampsEnabled {
-		optionsLength += header.EncodeTSOption(goTimestampAt(int64(time.Since(c.engine.epoch))), c.tsRecent.Load(), optionsStorage[optionsLength:])
-	}
-	optionsLength += header.AddTCPOptionPadding(optionsStorage, optionsLength)
-	tcpHeaderLength := header.TCPMinimumSize + optionsLength
-	totalLength := ipHeaderLength + tcpHeaderLength
-	c.handshakeLength = uint8(totalLength)
-	packet := c.handshakeImage[:totalLength]
-	tcpHdr := header.TCP(packet[ipHeaderLength:])
-	tcpHdr.Encode(&header.TCPFields{
-		SrcPort:    c.local.Port,
-		DstPort:    c.peer.Port,
-		SeqNum:     c.sendISN,
-		AckNum:     ackNumber,
-		DataOffset: uint8(tcpHeaderLength),
-		Flags:      flags,
-		WindowSize: uint16(min(c.receiveCapacity, 0xffff)),
-	})
-	pseudoSum := goEncodeNetworkHeader(packet, c.ipVersion, header.TCPProtocolNumber, c.local.Addr, c.peer.Addr, tcpHeaderLength, uint16(c.ident.Add(1)))
-	tcpHdr.SetChecksum(0)
-	tcpHdr.SetChecksum(^checksum.Checksum(tcpHdr, pseudoSum))
+	c.rsBuildHandshake(localMSS, windowScale, sackPermitted, flags, ackNumber) //H
 }
 
 var errGoTransmitBlocked = E.New("go: transmit blocked")

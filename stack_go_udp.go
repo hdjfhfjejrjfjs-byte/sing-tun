@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -248,6 +247,8 @@ type GoPacketConn struct {
 	ipVersion        uint8
 	templateLength   int
 	checksumOffload  bool
+	clientAddr       netip.Addr //H
+	clientPort       uint16     //H
 	template         [header.IPv6MinimumSize + header.UDPMinimumSize]byte
 	conn             atomic.Pointer[UDPNatConn]
 	tracker          atomic.Pointer[FlowTracker]
@@ -259,34 +260,13 @@ type GoPacketConn struct {
 
 func (w *GoPacketConn) buildTemplate(ipVersion uint8, client M.Socksaddr) {
 	w.ipVersion = ipVersion
-	clientAddr := client.Addr
-	if ipVersion == 4 {
-		w.templateLength = header.IPv4MinimumSize + header.UDPMinimumSize
-		ipHdr := header.IPv4(w.template[:w.templateLength])
-		ipHdr.Encode(&header.IPv4Fields{
-			TotalLength: uint16(w.templateLength),
-			TTL:         synthesizedTTL,
-			Protocol:    uint8(header.UDPProtocolNumber),
-			SrcAddr:     clientAddr,
-			DstAddr:     clientAddr,
-		})
-		header.UDP(ipHdr[header.IPv4MinimumSize:]).Encode(&header.UDPFields{
-			DstPort: client.Port,
-		})
-	} else {
-		w.templateLength = header.IPv6MinimumSize + header.UDPMinimumSize
-		ipHdr := header.IPv6(w.template[:w.templateLength])
-		ipHdr.Encode(&header.IPv6Fields{
-			PayloadLength:     header.UDPMinimumSize,
-			TransportProtocol: header.UDPProtocolNumber,
-			HopLimit:          synthesizedTTL,
-			SrcAddr:           clientAddr,
-			DstAddr:           clientAddr,
-		})
-		header.UDP(ipHdr[header.IPv6MinimumSize:]).Encode(&header.UDPFields{
-			DstPort: client.Port,
-		})
-	}
+	w.clientAddr = client.Addr //H
+	w.clientPort = client.Port //H
+	if ipVersion == 4 { //H
+		w.templateLength = header.IPv4MinimumSize + header.UDPMinimumSize //H
+	} else { //H
+		w.templateLength = header.IPv6MinimumSize + header.UDPMinimumSize //H
+	} //H
 }
 
 func (w *GoPacketConn) preparePacketHeader(packet []byte, payload []byte, destination M.Socksaddr, checksumOffload bool) (ForwardFrameMeta, error) {
@@ -304,40 +284,18 @@ func (w *GoPacketConn) preparePacketHeader(packet []byte, payload []byte, destin
 		destination = M.SocksaddrFrom(netip.AddrFrom16(destination.Addr.As16()), destination.Port)
 	}
 	var meta ForwardFrameMeta
-	copy(packet, w.template[:w.templateLength])
-	udpLength := uint16(header.UDPMinimumSize + len(payload))
-	var sourceAddress, destinationAddress []byte
-	if w.ipVersion == 4 {
-		ipHdr := header.IPv4(packet[:header.IPv4MinimumSize])
-		ipHdr.SetTotalLength(uint16(w.templateLength + len(payload)))
-		ipHdr.SetID(uint16(w.engine.stack.fragmentIdentification.Add(1)))
-		ipHdr.SetSourceAddr(destination.Addr)
-		ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
-		sourceAddress = ipHdr.SourceAddressSlice()
-		destinationAddress = ipHdr.DestinationAddressSlice()
-	} else {
-		ipHdr := header.IPv6(packet[:header.IPv6MinimumSize])
-		ipHdr.SetPayloadLength(udpLength)
-		ipHdr.SetSourceAddr(destination.Addr)
-		sourceAddress = ipHdr.SourceAddressSlice()
-		destinationAddress = ipHdr.DestinationAddressSlice()
-	}
-	udpHdr := header.UDP(packet[w.templateLength-header.UDPMinimumSize : w.templateLength])
-	udpHdr.SetSourcePort(destination.Port)
-	udpHdr.SetLength(udpLength)
-	pseudoSum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, sourceAddress, destinationAddress, udpLength)
-	if checksumOffload {
-		udpHdr.SetChecksum(pseudoSum)
-		meta.needsChecksum = true
-		meta.checksumStart = uint16(w.templateLength - header.UDPMinimumSize)
-		meta.checksumOffset = goUDPChecksumOffset
-	} else {
-		sum := ^checksum.Checksum(payload, udpHdr.CalculateChecksum(pseudoSum))
-		if sum == 0 {
-			sum = 0xffff
-		}
-		udpHdr.SetChecksum(sum)
-	}
+	var ident uint16 //H
+	if w.ipVersion == 4 { //H
+		ident = uint16(w.engine.stack.fragmentIdentification.Add(1)) //H
+	} //H
+	if !rsEncodeUDPHeader(packet[:w.templateLength], w.ipVersion, destination.Addr, w.clientAddr, destination.Port, w.clientPort, payload, ident, checksumOffload) { //H
+		return ForwardFrameMeta{}, errGoFrameDropped //H
+	} //H
+	if checksumOffload { //H
+		meta.needsChecksum = true //H
+		meta.checksumStart = uint16(w.templateLength - header.UDPMinimumSize) //H
+		meta.checksumOffset = goUDPChecksumOffset //H
+	} //H
 	trackerPointer := w.tracker.Load()
 	if trackerPointer != nil {
 		(*trackerPointer).CountReverse(w.templateLength + len(payload))

@@ -41,27 +41,7 @@ func (e *goEngine) drainDescriptors(conn *GoConn) {
 }
 
 func (e *goEngine) summarizeFlight(conn *GoConn) {
-	var summary goFlightSummary
-	for index := range conn.scoreboard.entries {
-		descriptor := &conn.scoreboard.entries[index]
-		if descriptor.flags&goDescriptorRetransmitted != 0 {
-			summary.retransmitted++
-		}
-		if descriptor.flags&goDescriptorSacked != 0 {
-			summary.sackedOut++
-			continue
-		}
-		if descriptor.flags&goDescriptorLost != 0 {
-			summary.lostOut++
-		}
-		if descriptor.flags&goDescriptorRetransmitOut != 0 {
-			summary.retransmitOut++
-		}
-	}
-	if !conn.sackPermitted {
-		summary.sackedOut = conn.renoSacked
-	}
-	conn.flight = summary
+	conn.flight = rsSummarizeFlight(conn.scoreboard.entries, conn.sackPermitted, conn.renoSacked) //H
 	e.refreshPacketsOut(conn)
 }
 
@@ -462,20 +442,7 @@ func (e *goEngine) ackUpdateRoundTrip(conn *GoConn, flags goAckFlags, sequenceRo
 		return
 	}
 	e.updateRoundTripMin(conn, uint32(min(controlRoundTrip, goRTOMaxMicros)), flags, now)
-	measured := int32(min(sequenceRoundTrip, goRTOMaxMicros))
-	if conn.smoothedRoundTrip == 0 {
-		conn.smoothedRoundTrip = measured
-		conn.roundTripVariance = measured / 2
-	} else {
-		difference := measured - conn.smoothedRoundTrip
-		if difference < 0 {
-			difference = -difference
-		}
-		conn.roundTripVariance += (difference - conn.roundTripVariance) / 4
-		conn.smoothedRoundTrip += (measured - conn.smoothedRoundTrip) / 8
-	}
-	deviation := max(4*conn.roundTripVariance, goRTOGranularity)
-	conn.retransmitTimeout = min(max(conn.smoothedRoundTrip+deviation, goRTOFloorMicros), goRTOMaxMicros)
+	rsUpdateRttRto(sequenceRoundTrip, conn) //H
 }
 
 func (e *goEngine) updateRoundTripMin(conn *GoConn, roundTripMicros uint32, flags goAckFlags, now int64) {

@@ -1,7 +1,6 @@
 package tun
 
 import (
-	"encoding/binary"
 	"hash/maphash"
 	"math"
 	"net"
@@ -83,18 +82,7 @@ func (e *goEngine) answerNoFlow(parsed *forwardPacket) {
 }
 
 func goBuildNoFlowReset(scratch []byte, parsed *forwardPacket, ident uint16) ([]byte, bool) {
-	tcpHdr := header.TCP(parsed.transport)
-	dataOffset := int(tcpHdr.DataOffset())
-	if dataOffset < header.TCPMinimumSize || dataOffset > len(tcpHdr) {
-		return nil, false
-	}
-	ipHeaderLength := goNetworkHeaderLength(parsed.ipVersion)
-	packet := scratch[:ipHeaderLength+header.TCPMinimumSize]
-	replyTCP := header.TCP(packet[ipHeaderLength:])
-	encodeResetTCP(replyTCP, tcpHdr)
-	pseudoSum := goEncodeNetworkHeader(packet, parsed.ipVersion, header.TCPProtocolNumber, parsed.destination.Addr(), parsed.source.Addr(), header.TCPMinimumSize, ident)
-	replyTCP.SetChecksum(^replyTCP.CalculateChecksum(pseudoSum))
-	return packet, true
+	return rsBuildNoFlowReset(scratch, parsed, ident) //H
 }
 
 func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
@@ -431,44 +419,7 @@ type goRawSackBlock struct {
 }
 
 func goParseSackBlocks(tcpHdr header.TCP, dataOffset int, conn *GoConn, blocks *[goMaxSackBlocks]goRawSackBlock) int {
-	options := tcpHdr[header.TCPMinimumSize:dataOffset]
-	count := 0
-	for index := 0; index < len(options); {
-		switch options[index] {
-		case header.TCPOptionEOL:
-			return count
-		case header.TCPOptionNOP:
-			index++
-		case header.TCPOptionSACK:
-			if index+2 > len(options) {
-				return count
-			}
-			optionLength := int(options[index+1])
-			if optionLength < 2 || index+optionLength > len(options) || (optionLength-2)%8 != 0 {
-				return count
-			}
-			for offset := index + 2; offset+8 <= index+optionLength && count < goMaxSackBlocks; offset += 8 {
-				start := conn.sendOffset(binary.BigEndian.Uint32(options[offset:]))
-				end := conn.sendOffset(binary.BigEndian.Uint32(options[offset+4:]))
-				if end <= start {
-					continue
-				}
-				blocks[count] = goRawSackBlock{start: start, end: end}
-				count++
-			}
-			index += optionLength
-		default:
-			if index+2 > len(options) {
-				return count
-			}
-			optionLength := int(options[index+1])
-			if optionLength < 2 || index+optionLength > len(options) {
-				return count
-			}
-			index += optionLength
-		}
-	}
-	return count
+	return rsParseSackBlocks(tcpHdr, dataOffset, conn, blocks) //H
 }
 
 func goIsDuplicateSack(blocks []goRawSackBlock, ackOffset int64) bool {
