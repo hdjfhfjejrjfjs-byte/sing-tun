@@ -1,0 +1,14 @@
+[package]
+name = "sing-tun-ping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sing-tun-core.workspace = true
+sing-tun-proto.workspace = true
+bytes.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sing-tun-proto",
+    "crates/sing-tun-core",
+    "crates/sing-tun-flow",
+    "crates/sing-tun-device",
+    "crates/sing-tun-stack",
+    "crates/sing-tun-redirect",
+    "crates/sing-tun-monitor",
+    "crates/sing-tun-ping",
+    "crates/sing-tun",
+    "crates/sing-tun-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/sing-tun"
+rust-version = "1.80"
+
+[workspace.dependencies]
+sing-tun-proto = { path = "crates/sing-tun-proto" }
+sing-tun-core = { path = "crates/sing-tun-core" }
+sing-tun-flow = { path = "crates/sing-tun-flow" }
+sing-tun-device = { path = "crates/sing-tun-device" }
+sing-tun-stack = { path = "crates/sing-tun-stack" }
+sing-tun-redirect = { path = "crates/sing-tun-redirect" }
+sing-tun-monitor = { path = "crates/sing-tun-monitor" }
+sing-tun-ping = { path = "crates/sing-tun-ping" }
+sing-tun = { path = "crates/sing-tun" }
+
+arc-swap = "1.9"
+bitflags = "2.13"
+bytes = "1.12"
+futures-executor = "0.3"
+futures-io = "0.3"
+futures-task = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"] }
+libc = "0.2"
+parking_lot = "0.12"
+rand = "0.8"
+thiserror = "2.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

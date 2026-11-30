@@ -1,0 +1,15 @@
+[package]
+name = "sing-tun-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bitflags.workspace = true
+bytes.workspace = true
+futures-io.workspace = true
+futures-task.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true

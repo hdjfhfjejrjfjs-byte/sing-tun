@@ -1,0 +1,24 @@
+[package]
+name = "sing-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sing-tun-core.workspace = true
+sing-tun-proto.workspace = true
+sing-tun-flow.workspace = true
+sing-tun-device.workspace = true
+sing-tun-stack.workspace = true
+sing-tun-redirect.workspace = true
+sing-tun-monitor.workspace = true
+sing-tun-ping.workspace = true
+bytes.workspace = true
+futures-io.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+futures-executor.workspace = true
+futures-util.workspace = true
+rand.workspace = true

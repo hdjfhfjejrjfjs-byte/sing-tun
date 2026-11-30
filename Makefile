@@ -1,26 +1,20 @@
+.PHONY: build release fmt lint test clean
+
 build:
-	GOOS=darwin GOARCH=arm64 go build -v -tags with_gvisor .
-	GOOS=ios GOARCH=arm64 go build -v -tags with_gvisor .
-	GOOS=linux GOARCH=amd64 go build -v -tags with_gvisor .
-	GOOS=linux GOARCH=arm64 go build -v -tags with_gvisor .
-	GOOS=linux GOARCH=386 go build -v -tags with_gvisor .
-	GOOS=linux GOARCH=arm go build -v -tags with_gvisor .
-	GOOS=android GOARCH=arm64 go build -v -tags with_gvisor .
-	GOOS=windows GOARCH=amd64 go build -v -tags with_gvisor .
+	cargo build --workspace
+
+release:
+	cargo build --workspace --release
 
 fmt:
-	@golangci-lint fmt
+	cargo fmt --all
 
 lint:
-	GOOS=linux golangci-lint --max-same-issues=0 --max-issues-per-linter=0 run ./...
-	GOOS=android golangci-lint --max-same-issues=0 --max-issues-per-linter=0 run ./...
-	GOOS=windows golangci-lint --max-same-issues=0 --max-issues-per-linter=0 run ./...
-	GOOS=darwin golangci-lint --max-same-issues=0 --max-issues-per-linter=0 run ./...
-
-lint_install:
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
 
 test:
-	go build -v .
-	#go test -bench=. ./internal/checksum_test
-	go test -v $(TEST_FLAGS) .
+	cargo test --workspace
+
+clean:
+	cargo clean

@@ -1,0 +1,12 @@
+[package]
+name = "sing-tun-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

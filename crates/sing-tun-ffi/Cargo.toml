@@ -1,0 +1,13 @@
+[package]
+name = "sing-tun-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+sing-tun.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
