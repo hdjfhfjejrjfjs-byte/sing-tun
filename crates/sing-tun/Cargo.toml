@@ -13,10 +13,13 @@ sing-tun-stack.workspace = true
 sing-tun-redirect.workspace = true
 sing-tun-monitor.workspace = true
 sing-tun-ping.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
 futures-io.workspace = true
 parking_lot.workspace = true
+sing.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 futures-executor.workspace = true

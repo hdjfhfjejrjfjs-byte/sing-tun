@@ -32,6 +32,7 @@ sing-tun-ping = { path = "crates/sing-tun-ping" }
 sing-tun = { path = "crates/sing-tun" }
 
 arc-swap = "1.9"
+async-trait = "0.1"
 bitflags = "2.13"
 bytes = "1.12"
 futures-executor = "0.3"
@@ -41,7 +42,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 libc = "0.2"
 parking_lot = "0.12"
 rand = "0.8"
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
 thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 
 [profile.release]
 opt-level = 3

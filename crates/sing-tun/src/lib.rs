@@ -11,6 +11,7 @@
 //! - [`dnsinfo`] module (`dnsinfo` package parity).
 //! - [`ping`] module (`ping` package parity).
 
+pub mod sing_compat;
 pub mod stacks;
 
 /// `gtcpip` protocol headers, RFC 1071 checksums, and wrapping TCP sequence numbers.
