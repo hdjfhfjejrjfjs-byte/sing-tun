@@ -54,6 +54,9 @@ mod tests {
 
         let single: IpPrefix = "172.19.0.1/32".parse().unwrap();
         assert!(!has_next_address(single, 1));
+        assert_eq!(broadcast_addr(&[single]), None);
+        let p2p: IpPrefix = "172.19.0.2/31".parse().unwrap();
+        assert_eq!(broadcast_addr(&[p2p]), None);
     }
 
     #[test]

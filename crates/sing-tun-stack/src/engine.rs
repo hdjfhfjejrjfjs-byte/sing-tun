@@ -1941,9 +1941,13 @@ impl GoEngine {
                 let ctx_clone = self.ctx.clone();
                 let src = Socksaddr::Ip(parsed.source);
                 let dst = Socksaddr::Ip(target_dst);
-                thread::spawn(move || {
+                if handler.is_async_dispatch() {
                     handler.new_connection_ex(ctx_clone, user_conn, src, dst, None);
-                });
+                } else {
+                    thread::spawn(move || {
+                        handler.new_connection_ex(ctx_clone, user_conn, src, dst, None);
+                    });
+                }
             }
         } else {
             // Engage immediately (`SYN-ACK`) and deliver to `GoListener` or `Handler` on `Established`.
@@ -2147,7 +2151,7 @@ impl GoEngine {
             } else if let Some(handler) = self.handler.clone() {
                 let user_conn = Box::new(GoConn::from_shared(shared));
                 let ctx_clone = self.ctx.clone();
-                thread::spawn(move || {
+                if handler.is_async_dispatch() {
                     handler.new_connection_ex(
                         ctx_clone,
                         user_conn,
@@ -2155,7 +2159,17 @@ impl GoEngine {
                         Socksaddr::Ip(dst),
                         None,
                     );
-                });
+                } else {
+                    thread::spawn(move || {
+                        handler.new_connection_ex(
+                            ctx_clone,
+                            user_conn,
+                            Socksaddr::Ip(src),
+                            Socksaddr::Ip(dst),
+                            None,
+                        );
+                    });
+                }
             }
         }
     }

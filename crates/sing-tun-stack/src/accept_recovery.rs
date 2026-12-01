@@ -25,20 +25,28 @@ use crate::system_nat::TcpNat;
 
 /// Wrapper adapting `std::net::TcpStream` to [`TcpStreamConn`].
 pub struct StdTcpStreamConn {
-    stream: TcpStream,
+    stream: Option<TcpStream>,
     local: SocketAddr,
     remote: SocketAddr,
 }
 
 impl StdTcpStreamConn {
     pub fn new(stream: TcpStream) -> io::Result<Self> {
+        let _ = stream.set_nodelay(true);
         let local = stream.local_addr()?;
         let remote = stream.peer_addr()?;
         Ok(Self {
-            stream,
+            stream: Some(stream),
             local,
             remote,
         })
+    }
+
+    #[inline]
+    fn stream_ref(&self) -> io::Result<&TcpStream> {
+        self.stream
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "tcp stream already taken"))
     }
 }
 
@@ -46,17 +54,17 @@ impl Unpin for StdTcpStreamConn {}
 
 impl Read for StdTcpStreamConn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
+        self.stream_ref()?.read(buf)
     }
 }
 
 impl Write for StdTcpStreamConn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
+        self.stream_ref()?.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.stream_ref()?.flush()
     }
 }
 
@@ -66,7 +74,7 @@ impl AsyncRead for StdTcpStreamConn {
         _cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.stream.read(buf))
+        Poll::Ready(self.read(buf))
     }
 }
 
@@ -76,11 +84,11 @@ impl AsyncWrite for StdTcpStreamConn {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Poll::Ready(self.stream.write(buf))
+        Poll::Ready(self.write(buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.stream.flush())
+        Poll::Ready(self.flush())
     }
 
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -107,7 +115,7 @@ impl TcpStreamConn for StdTcpStreamConn {
             dl.saturating_duration_since(Instant::now())
                 .max(Duration::from_nanos(1))
         });
-        self.stream.set_read_timeout(timeout)
+        self.stream_ref()?.set_read_timeout(timeout)
     }
 
     fn set_write_deadline(&self, deadline: Option<Instant>) -> io::Result<()> {
@@ -115,23 +123,27 @@ impl TcpStreamConn for StdTcpStreamConn {
             dl.saturating_duration_since(Instant::now())
                 .max(Duration::from_nanos(1))
         });
-        self.stream.set_write_timeout(timeout)
+        self.stream_ref()?.set_write_timeout(timeout)
     }
 
     fn set_no_delay(&self, no_delay: bool) -> io::Result<()> {
-        self.stream.set_nodelay(no_delay)
+        self.stream_ref()?.set_nodelay(no_delay)
     }
 
     fn close_read(&self) -> io::Result<()> {
-        self.stream.shutdown(Shutdown::Read)
+        self.stream_ref()?.shutdown(Shutdown::Read)
     }
 
     fn close_write(&self) -> io::Result<()> {
-        self.stream.shutdown(Shutdown::Write)
+        self.stream_ref()?.shutdown(Shutdown::Write)
     }
 
     fn close_conn(&self) -> io::Result<()> {
-        self.stream.shutdown(Shutdown::Both)
+        self.stream_ref()?.shutdown(Shutdown::Both)
+    }
+
+    fn take_std_tcp_stream(&mut self) -> Option<io::Result<TcpStream>> {
+        self.stream.take().map(Ok)
     }
 }
 
@@ -535,7 +547,7 @@ impl SystemTcpAcceptor {
                             if let Ok(conn) = StdTcpStreamConn::new(stream) {
                                 let handler = Arc::clone(handler);
                                 let ctx = self.ctx.clone();
-                                thread::spawn(move || {
+                                if handler.is_async_dispatch() {
                                     handler.new_connection_ex(
                                         ctx,
                                         Box::new(conn),
@@ -543,7 +555,17 @@ impl SystemTcpAcceptor {
                                         Socksaddr::Ip(session.destination),
                                         None,
                                     );
-                                });
+                                } else {
+                                    thread::spawn(move || {
+                                        handler.new_connection_ex(
+                                            ctx,
+                                            Box::new(conn),
+                                            Socksaddr::Ip(session.source),
+                                            Socksaddr::Ip(session.destination),
+                                            None,
+                                        );
+                                    });
+                                }
                             }
                         } else {
                             self.logger.trace(&format!(

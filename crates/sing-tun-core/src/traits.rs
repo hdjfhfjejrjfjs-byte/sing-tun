@@ -106,6 +106,14 @@ pub trait TcpStreamConn: Read + Write + AsyncRead + AsyncWrite + Unpin + Send + 
     fn close_read(&self) -> io::Result<()>;
     fn close_write(&self) -> io::Result<()>;
     fn close_conn(&self) -> io::Result<()>;
+
+    /// Extracts or clones the underlying OS `std::net::TcpStream` when this connection is backed
+    /// by a kernel TCP socket (`System` stack or `AutoRedirect`), allowing Tokio adapters to
+    /// register it directly with the OS reactor (`kqueue` / `epoll` / `IOCP`) without blocking
+    /// async worker threads.
+    fn take_std_tcp_stream(&mut self) -> Option<io::Result<std::net::TcpStream>> {
+        None
+    }
 }
 
 /// Bidirectional UDP session packet connection delivered to `Handler::new_packet_connection_ex`
@@ -116,12 +124,36 @@ pub trait UdpPacketConn: PacketWriter {
     fn local_addr(&self) -> SocketAddr;
     fn set_read_deadline(&self, deadline: Option<Instant>) -> io::Result<()>;
     fn close_conn(&self) -> io::Result<()>;
+
+    /// Returns `true` when [`Self::poll_read_packet`] registers `cx.waker()` natively so async
+    /// callers can await packets without `spawn_blocking`.
+    fn supports_async_poll(&self) -> bool {
+        false
+    }
+
+    /// Non-blocking waker-registered packet poll for async runtimes.
+    fn poll_read_packet(
+        &self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(Vec<u8>, Socksaddr)>> {
+        match self.try_read_packet() {
+            Ok(Some(item)) => std::task::Poll::Ready(Ok(item)),
+            Ok(None) => std::task::Poll::Pending,
+            Err(e) => std::task::Poll::Ready(Err(e)),
+        }
+    }
 }
 
 pub type CloseHandlerFunc = Box<dyn FnOnce(Option<TunError>) + Send>;
 
 /// Upstream traffic handler (`tun.go:Handler`).
 pub trait Handler: Send + Sync {
+    /// Returns `true` when `new_connection_ex` and `new_packet_connection_ex` spawn tasks
+    /// asynchronously without blocking the caller thread (e.g. `TokioHandlerBridge`).
+    fn is_async_dispatch(&self) -> bool {
+        false
+    }
+
     fn judge_flow(
         &self,
         protocol: u8,

@@ -85,6 +85,7 @@ pub(crate) fn prefix_netmask_v6(prefix: IpPrefix) -> [u8; 16] {
 // ============================================================================
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
 mod imp {
     use std::any::Any;
     use std::ffi::CStr;
@@ -435,7 +436,7 @@ mod imp {
     impl NativeDarwinTun {
         /// Opens and configures a native Darwin `utun` interface or wraps `options.file_descriptor`
         /// (`tun_darwin.go:New`).
-        pub fn new(options: Options) -> Result<Self> {
+        pub fn new(mut options: Options) -> Result<Self> {
             let mtu = if options.mtu == 0 {
                 1500usize
             } else {
@@ -444,14 +445,21 @@ mod imp {
             let batch_size = ((512 * 1024) / mtu) + 1;
 
             let tun_fd = if options.file_descriptor <= 0 {
-                let if_index = parse_utun_index(&options.name)?;
+                if options.name.is_empty() {
+                    options.name = sing_tun_core::calculate_interface_name("");
+                }
+                let sc_unit = if options.name.is_empty() {
+                    0u32
+                } else {
+                    parse_utun_index(&options.name)?.saturating_add(1)
+                };
                 // SAFETY: opening kernel control socket (`AF_SYSTEM`, `SOCK_DGRAM`, `SYSPROTO_CONTROL`).
                 let fd =
                     unsafe { libc::socket(libc::AF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL) };
                 if fd < 0 {
                     return Err(io::Error::last_os_error().into());
                 }
-                if let Err(err) = create_utun(fd, if_index, &options.name, &options)
+                if let Err(err) = create_utun(fd, sc_unit, &mut options)
                     .and_then(|()| configure_utun(fd, options.exp_multi_pending_packets, mtu))
                 {
                     // SAFETY: close newly created socket on initialization error.
@@ -464,6 +472,11 @@ mod imp {
             } else {
                 let fd = options.file_descriptor;
                 configure_utun(fd, options.exp_multi_pending_packets, mtu)?;
+                if options.name.is_empty() {
+                    if let Some(assigned) = query_utun_ifname(fd) {
+                        options.name = assigned;
+                    }
+                }
                 fd
             };
 
@@ -647,6 +660,18 @@ mod imp {
                     let err = io::Error::last_os_error();
                     match err.raw_os_error() {
                         Some(libc::EINTR) => continue,
+                        Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                            let mut pfd = libc::pollfd {
+                                fd,
+                                events: libc::POLLOUT,
+                                revents: 0,
+                            };
+                            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                            if rc > 0 {
+                                continue;
+                            }
+                            return Ok(buf.len());
+                        }
                         Some(libc::ENOBUFS) => return Ok(buf.len()),
                         Some(libc::EBADF) => {
                             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
@@ -684,39 +709,8 @@ mod imp {
             if fd < 0 {
                 return Err(TunError::Closed);
             }
-            // Verify `fd` is an `AF_SYSTEM` kernel control socket before querying `SYSPROTO_CONTROL`
-            // (on `AF_UNIX` sockets, level 2 / opt 2 aliases `LOCAL_PEERCRED`).
-            // SAFETY: `getsockname` into zeroed `sockaddr_storage`.
-            let is_af_system = unsafe {
-                let mut ss: libc::sockaddr_storage = mem::zeroed();
-                let mut ss_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                libc::getsockname(
-                    fd,
-                    (&mut ss as *mut libc::sockaddr_storage).cast(),
-                    &mut ss_len,
-                ) == 0
-                    && i32::from(ss.ss_family) == libc::AF_SYSTEM
-            };
-            if is_af_system {
-                let mut buf = [0u8; libc::IFNAMSIZ + 16];
-                let mut len = buf.len() as libc::socklen_t;
-                // SAFETY: `getsockopt` with `SYSPROTO_CONTROL` / `UTUN_OPT_IFNAME` into stack buffer.
-                let rc = unsafe {
-                    libc::getsockopt(
-                        fd,
-                        SYSPROTO_CONTROL,
-                        UTUN_OPT_IFNAME,
-                        buf.as_mut_ptr().cast(),
-                        &mut len,
-                    )
-                };
-                if rc == 0 && len > 0 {
-                    if let Ok(cstr) = CStr::from_bytes_until_nul(&buf[..len as usize]) {
-                        return Ok(cstr.to_string_lossy().into_owned());
-                    }
-                    let trimmed = &buf[..(len as usize).saturating_sub(1)];
-                    return Ok(String::from_utf8_lossy(trimmed).into_owned());
-                }
+            if let Some(ifname) = query_utun_ifname(fd) {
+                return Ok(ifname);
             }
             // Fallback when wrapping a pre-opened or non-UTUN file descriptor.
             let st = self.state.lock();
@@ -920,6 +914,18 @@ mod imp {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
+                Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc > 0 {
+                        continue;
+                    }
+                    return Ok(());
+                }
                 // Tolerate transient kernel buffer pressure without tearing down the TUN.
                 Some(libc::ENOBUFS) => return Ok(()),
                 Some(libc::EBADF) => return Err(TunError::Closed),
@@ -987,7 +993,39 @@ mod imp {
         }
     }
 
-    fn create_utun(tun_fd: RawFd, if_index: u32, name: &str, options: &Options) -> Result<()> {
+    fn query_utun_ifname(fd: RawFd) -> Option<String> {
+        // Note: on XNU `AF_SYSTEM` (`com.apple.net.utun_control`), `getsockname()` fails with
+        // `EINVAL` / `ENOTSUP`, whereas `getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ...)`
+        // directly returns `"utun<N>\0"`. Validating the `"utun"` + digits prefix safely rejects
+        // any non-UTUN `AF_UNIX` `LOCAL_PEERCRED` (`xucred` version struct) alias.
+        let mut buf = [0u8; libc::IFNAMSIZ + 16];
+        let mut len = buf.len() as libc::socklen_t;
+        // SAFETY: `getsockopt` with `SYSPROTO_CONTROL` / `UTUN_OPT_IFNAME` into stack buffer.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                SYSPROTO_CONTROL,
+                UTUN_OPT_IFNAME,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && len > 0 {
+            let candidate = if let Ok(cstr) = CStr::from_bytes_until_nul(&buf[..len as usize]) {
+                cstr.to_str().ok()?.to_string()
+            } else {
+                let trimmed = &buf[..(len as usize).saturating_sub(1)];
+                std::str::from_utf8(trimmed).ok()?.to_string()
+            };
+            if parse_utun_index(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn create_utun(tun_fd: RawFd, sc_unit: u32, options: &mut Options) -> Result<()> {
         // SAFETY: `ctl_info` is a C POD struct.
         let mut ctl_info: libc::ctl_info = unsafe { mem::zeroed() };
         for (dst, &src) in ctl_info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.iter()) {
@@ -998,24 +1036,46 @@ mod imp {
             return Err(io::Error::last_os_error().into());
         }
 
-        let sc = libc::sockaddr_ctl {
+        let mut sc = libc::sockaddr_ctl {
             sc_len: mem::size_of::<libc::sockaddr_ctl>() as u8,
             sc_family: libc::AF_SYSTEM as u8,
             ss_sysaddr: libc::AF_SYS_CONTROL as u16,
             sc_id: ctl_info.ctl_id,
-            sc_unit: if_index.saturating_add(1),
+            sc_unit,
             sc_reserved: [0; 5],
         };
-        // SAFETY: connecting kernel control socket to `utun` unit `if_index + 1`.
-        let rc = unsafe {
+        // SAFETY: connecting kernel control socket to `utun` unit (`0` = kernel auto-assigned).
+        let mut rc = unsafe {
             libc::connect(
                 tun_fd,
                 (&sc as *const libc::sockaddr_ctl).cast(),
                 mem::size_of::<libc::sockaddr_ctl>() as libc::socklen_t,
             )
         };
+        if rc < 0 && sc_unit != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY)
+        {
+            // Calculated unit raced with another process; let XNU auto-assign a free unit (`0`).
+            sc.sc_unit = 0;
+            options.name.clear();
+            rc = unsafe {
+                libc::connect(
+                    tun_fd,
+                    (&sc as *const libc::sockaddr_ctl).cast(),
+                    mem::size_of::<libc::sockaddr_ctl>() as libc::socklen_t,
+                )
+            };
+        }
         if rc < 0 {
             return Err(io::Error::last_os_error().into());
+        }
+
+        if let Some(assigned) = query_utun_ifname(tun_fd) {
+            options.name = assigned;
+        }
+        if options.name.is_empty() {
+            return Err(TunError::other(
+                "failed to determine kernel-assigned utun interface name",
+            ));
         }
 
         let mtu = if options.mtu == 0 { 1500 } else { options.mtu };
@@ -1024,9 +1084,16 @@ mod imp {
                 ifr_name: [0; libc::IFNAMSIZ],
                 ifr_mtu: mtu as i32,
             };
-            copy_ifname(&mut ifr.ifr_name, name)?;
+            copy_ifname(&mut ifr.ifr_name, &options.name)?;
             // SAFETY: `SIOCSIFMTU` takes `struct ifreq` with `ifr_mtu`.
             if unsafe { libc::ioctl(sock, libc::SIOCSIFMTU, &ifr) } < 0 {
+                if mtu > 1500 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                    ifr.ifr_mtu = 1500;
+                    options.mtu = 1500;
+                    if unsafe { libc::ioctl(sock, libc::SIOCSIFMTU, &ifr) } == 0 {
+                        return Ok(());
+                    }
+                }
                 return Err(io::Error::last_os_error().into());
             }
             Ok(())
@@ -1045,7 +1112,7 @@ mod imp {
                     ifra_dstaddr: make_sockaddr_in(addr),
                     ifra_mask: make_sockaddr_in(mask_ip),
                 };
-                copy_ifname(&mut req.ifra_name, name)?;
+                copy_ifname(&mut req.ifra_name, &options.name)?;
                 with_temp_socket(libc::AF_INET, libc::SOCK_DGRAM, 0, |sock| {
                     // SAFETY: `SIOCAIFADDR` takes `struct ifaliasreq`.
                     if unsafe { libc::ioctl(sock, SIOCAIFADDR_DARWIN, &req) } < 0 {
@@ -1061,7 +1128,7 @@ mod imp {
                 let mask_ip = Ipv6Addr::from(prefix_netmask_v6(address));
                 // SAFETY: zero-initializing POD `IfAliasReq6`.
                 let mut req6: IfAliasReq6 = unsafe { mem::zeroed() };
-                copy_ifname(&mut req6.ifra_name, name)?;
+                copy_ifname(&mut req6.ifra_name, &options.name)?;
                 req6.ifra_addr = make_sockaddr_in6(addr);
                 req6.ifra_mask = make_sockaddr_in6(mask_ip);
                 req6.ifra_flags = IN6_IFF_NODAD | IN6_IFF_SECURED;
@@ -1087,6 +1154,13 @@ mod imp {
         }
 
         Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn create_utun(_tun_fd: RawFd, _sc_unit: u32, _options: &mut Options) -> Result<()> {
+        Err(TunError::other(
+            "kernel utun creation requires NetworkExtension file_descriptor on iOS/tvOS",
+        ))
     }
 
     fn configure_utun(tun_fd: RawFd, multi_pending_packets: bool, mtu: usize) -> Result<()> {
@@ -1151,6 +1225,7 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn set_routes(st: &mut RouteState) -> Result<()> {
         if st.options.file_descriptor > 0 {
             return Ok(());
@@ -1201,6 +1276,12 @@ mod imp {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn set_routes(_st: &mut RouteState) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn unset_routes(st: &mut RouteState) -> Result<()> {
         if !st.route_set {
             return Ok(());
@@ -1229,6 +1310,13 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn unset_routes(st: &mut RouteState) -> Result<()> {
+        st.route_set = false;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn append_sockaddr<T: Copy>(buf: &mut Vec<u8>, sa: &T) {
         let size = mem::size_of::<T>();
         // SAFETY: `sockaddr_in` / `sockaddr_in6` are repr(C) POD structs.
@@ -1240,6 +1328,7 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn exec_route(
         rtm_type: u8,
         interface_scope: bool,
@@ -1311,6 +1400,7 @@ mod imp {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn flush_dns_cache() {
         let _ = thread::Builder::new()
             .name("sing-tun-dnsflush".into())
@@ -1318,6 +1408,9 @@ mod imp {
                 let _ = Command::new("dscacheutil").arg("-flushcache").status();
             });
     }
+
+    #[cfg(not(target_os = "macos"))]
+    fn flush_dns_cache() {}
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]

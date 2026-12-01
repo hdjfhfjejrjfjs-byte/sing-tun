@@ -18,13 +18,15 @@ use sing_tun_core::{
 use crate::dnsinfo;
 use crate::wakeup::{poll_with_wakeup, set_cloexec_nonblock, BurstCoalescer, WakeupPipe};
 
+#[cfg(target_os = "macos")]
+use super::route_parse::DARWIN_SIZEOF_RT_MSGHDR;
 use super::route_parse::{
     build_darwin_rtm_get_v4, darwin_has_relevant_route_event, is_excluded_interface,
     parse_darwin_rib_routes, select_darwin_default_interface, DARWIN_RTM_GET,
-    DARWIN_SIZEOF_RT_MSGHDR,
 };
 use super::{find_default_interface_by_udp_connect, CallbackRegistry};
 
+#[cfg(target_os = "macos")]
 const _: () = assert!(std::mem::size_of::<libc::rt_msghdr>() == DARWIN_SIZEOF_RT_MSGHDR);
 
 static RTM_SEQ_COUNTER: AtomicI32 = AtomicI32::new(1);

@@ -1145,6 +1145,7 @@ impl UDPNat {
                     write_deadline: None,
                 }),
                 queue_cv: Condvar::new(),
+                read_waker: Mutex::new(None),
                 close_once: AtomicBool::new(false),
                 filter_session_id,
                 filter_peer,
@@ -1190,17 +1191,27 @@ impl UDPNat {
                     Arc::clone(&conn) as Arc<dyn UdpPacketConn>;
                 let src_clone = source.clone();
                 let dst_clone = destination.clone();
-                let _ = thread::Builder::new()
-                    .name("sing-tun-udp-session".to_string())
-                    .spawn(move || {
-                        handler.new_packet_connection_ex(
-                            ctx,
-                            conn_for_handler,
-                            src_clone,
-                            dst_clone,
-                            on_close,
-                        );
-                    });
+                if handler.is_async_dispatch() {
+                    handler.new_packet_connection_ex(
+                        ctx,
+                        conn_for_handler,
+                        src_clone,
+                        dst_clone,
+                        on_close,
+                    );
+                } else {
+                    let _ = thread::Builder::new()
+                        .name("sing-tun-udp-session".to_string())
+                        .spawn(move || {
+                            handler.new_packet_connection_ex(
+                                ctx,
+                                conn_for_handler,
+                                src_clone,
+                                dst_clone,
+                                on_close,
+                            );
+                        });
+                }
             }
         }
 
@@ -1226,6 +1237,7 @@ pub struct UDPNatConn {
     local_addr: Socksaddr,
     queue: Mutex<PacketQueueState>,
     queue_cv: Condvar,
+    read_waker: Mutex<Option<std::task::Waker>>,
     close_once: AtomicBool,
     filter_session_id: u64,
     filter_peer: Option<SocketAddr>,
@@ -1233,14 +1245,28 @@ pub struct UDPNatConn {
 }
 
 impl UDPNatConn {
-    fn enqueue(&self, payload: Vec<u8>, destination: Socksaddr) {
-        let mut guard = self.queue.lock();
-        if guard.closed {
-            return;
+    fn wake_reader(&self) {
+        if let Some(w) = self.read_waker.lock().take() {
+            w.wake();
         }
-        if guard.packets.len() < PACKET_CHAN_CAPACITY {
-            guard.packets.push_back((payload, destination));
-            self.queue_cv.notify_one();
+    }
+
+    fn enqueue(&self, payload: Vec<u8>, destination: Socksaddr) {
+        let pushed = {
+            let mut guard = self.queue.lock();
+            if guard.closed {
+                return;
+            }
+            if guard.packets.len() < PACKET_CHAN_CAPACITY {
+                guard.packets.push_back((payload, destination));
+                self.queue_cv.notify_one();
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            self.wake_reader();
         }
     }
 
@@ -1471,6 +1497,7 @@ impl UDPNatConn {
             guard.packets.clear();
             self.queue_cv.notify_all();
         }
+        self.wake_reader();
         self.clear_filter_peers();
         if self.interface_index != 0 {
             if let Some(service) = self.service.upgrade() {
@@ -1567,5 +1594,32 @@ impl UdpPacketConn for UDPNatConn {
     fn close_conn(&self) -> io::Result<()> {
         self.close_internal();
         Ok(())
+    }
+
+    fn supports_async_poll(&self) -> bool {
+        true
+    }
+
+    fn poll_read_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(Vec<u8>, Socksaddr)>> {
+        let mut guard = self.queue.lock();
+        if let Some(pkt) = guard.packets.pop_front() {
+            return std::task::Poll::Ready(Ok(pkt));
+        }
+        if guard.closed {
+            return std::task::Poll::Ready(Err(
+                io::Error::new(io::ErrorKind::BrokenPipe, "closed pipe").into(),
+            ));
+        }
+        {
+            let mut slot = self.read_waker.lock();
+            match slot.as_ref() {
+                Some(existing) if existing.will_wake(cx.waker()) => {}
+                _ => *slot = Some(cx.waker().clone()),
+            }
+        }
+        std::task::Poll::Pending
     }
 }

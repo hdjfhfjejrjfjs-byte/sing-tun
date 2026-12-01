@@ -163,6 +163,11 @@ impl TcpStreamConn for RedirectTcpConn {
         let _ = self.stream.shutdown(Shutdown::Both);
         Ok(())
     }
+
+    fn take_std_tcp_stream(&mut self) -> Option<io::Result<TcpStream>> {
+        let _ = self.stream.set_nodelay(true);
+        Some(self.stream.try_clone())
+    }
 }
 
 /// Recovers the pre-NAT destination of a redirected `TcpStream` via `SO_ORIGINAL_DST`

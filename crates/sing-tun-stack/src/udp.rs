@@ -8,13 +8,14 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use sing_tun_core::{
-    CancelToken, FlowCloseReason, FlowHandle, FlowTracker, FlowVerdict, Handler, NATFiltering,
-    NATMapping, PacketBuf, PacketWriter, Result, Socksaddr, TunError, UdpPacketConn,
+    CancelToken, CloseHandlerFunc, FlowCloseReason, FlowHandle, FlowTracker, FlowVerdict, Handler,
+    NATFiltering, NATMapping, PacketBuf, PacketWriter, Result, Socksaddr, TunError, UdpPacketConn,
 };
 use sing_tun_proto::header::{IPV4_MINIMUM_SIZE, UDP_MINIMUM_SIZE};
 
@@ -23,6 +24,7 @@ use crate::packet::{
     build_icmp_error, encode_udp_packet, fragment_ipv4_packet, fragment_ipv6_packet, IcmpErrorKind,
 };
 use crate::profile::RECEIVE_CAPACITY_MAX;
+use crate::ring::AtomicWaker;
 
 /// Default per-socket UDP receive buffer budget (`SK_RMEM_MAX = 212992`).
 pub const GO_UDP_RECEIVE_CAPACITY: usize = 212_992;
@@ -129,6 +131,7 @@ pub(crate) struct UdpSocketShared {
     pub remote: Option<SocketAddr>,
     inner: Mutex<UdpSocketInner>,
     cv: Condvar,
+    read_waker: AtomicWaker,
     sink: Arc<dyn PacketSink>,
     frag_ident: Arc<AtomicU32>,
     notifier: Arc<dyn EngineNotify>,
@@ -156,6 +159,7 @@ impl UdpSocketShared {
                 write_deadline: None,
             }),
             cv: Condvar::new(),
+            read_waker: AtomicWaker::new(),
             sink,
             frag_ident,
             notifier,
@@ -183,6 +187,7 @@ impl UdpSocketShared {
             }
         };
         if accepted {
+            self.read_waker.wake();
             self.cv.notify_one();
         }
         accepted
@@ -190,6 +195,7 @@ impl UdpSocketShared {
 
     pub fn deliver_error(&self, err: io::Error) {
         self.inner.lock().pending_err = Some(err);
+        self.read_waker.wake();
         self.cv.notify_one();
     }
 
@@ -200,6 +206,7 @@ impl UdpSocketShared {
             g.queue.clear();
             g.queued_bytes = 0;
         }
+        self.read_waker.wake();
         self.cv.notify_all();
     }
 
@@ -407,6 +414,24 @@ impl UdpPacketConn for GoUdpConn {
     fn close_conn(&self) -> io::Result<()> {
         self.close()
     }
+
+    fn supports_async_poll(&self) -> bool {
+        true
+    }
+
+    fn poll_read_packet(&self, cx: &mut Context<'_>) -> Poll<Result<(Vec<u8>, Socksaddr)>> {
+        match self.shared.try_datagram() {
+            Ok(Some((p, s))) => return Poll::Ready(Ok((p, Socksaddr::Ip(s)))),
+            Ok(None) => {}
+            Err(e) => return Poll::Ready(Err(TunError::Io(e))),
+        }
+        self.shared.read_waker.register(cx.waker());
+        match self.shared.try_datagram() {
+            Ok(Some((p, s))) => Poll::Ready(Ok((p, Socksaddr::Ip(s)))),
+            Ok(None) => Poll::Pending,
+            Err(e) => Poll::Ready(Err(TunError::Io(e))),
+        }
+    }
 }
 
 // ============================================================================
@@ -460,6 +485,7 @@ pub struct GoUdpSessionConn {
     filtering: NATFiltering,
     inner: Mutex<SessionInner>,
     cv: Condvar,
+    read_waker: AtomicWaker,
     sink: Arc<dyn PacketSink>,
     frag_ident: Arc<AtomicU32>,
     tracker: Mutex<Option<Arc<dyn FlowTracker>>>,
@@ -491,6 +517,7 @@ impl GoUdpSessionConn {
                 snapshot: Some(first_packet.to_vec()),
             }),
             cv: Condvar::new(),
+            read_waker: AtomicWaker::new(),
             sink,
             frag_ident,
             tracker: Mutex::new(None),
@@ -568,6 +595,7 @@ impl GoUdpSessionConn {
             }
         };
         if wake {
+            self.read_waker.wake();
             self.cv.notify_one();
         }
     }
@@ -610,6 +638,7 @@ impl GoUdpSessionConn {
             }
         };
         if changed {
+            self.read_waker.wake();
             self.cv.notify_all();
         }
         self.notify_tracker_close_reason(reason);
@@ -708,6 +737,7 @@ impl UdpPacketConn for GoUdpSessionConn {
 
     fn set_read_deadline(&self, deadline: Option<Instant>) -> io::Result<()> {
         self.inner.lock().read_deadline = deadline;
+        self.read_waker.wake();
         self.cv.notify_all();
         Ok(())
     }
@@ -718,9 +748,28 @@ impl UdpPacketConn for GoUdpSessionConn {
             g.closed = true;
             g.queue.clear();
             drop(g);
+            self.read_waker.wake();
             self.cv.notify_all();
         }
         Ok(())
+    }
+
+    fn supports_async_poll(&self) -> bool {
+        true
+    }
+
+    fn poll_read_packet(&self, cx: &mut Context<'_>) -> Poll<Result<(Vec<u8>, Socksaddr)>> {
+        match self.try_read_packet() {
+            Ok(Some(item)) => return Poll::Ready(Ok(item)),
+            Ok(None) => {}
+            Err(e) => return Poll::Ready(Err(e)),
+        }
+        self.read_waker.register(cx.waker());
+        match self.try_read_packet() {
+            Ok(Some(item)) => Poll::Ready(Ok(item)),
+            Ok(None) => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 }
 
@@ -877,16 +926,27 @@ impl UdpSessionManager {
         let session_for_close = Arc::clone(&session);
 
         let _ = session.key;
-        thread::spawn(move || {
+        let on_close: CloseHandlerFunc = Box::new(move |err| {
+            session_for_close.notify_tracker_close(err.as_ref());
+        });
+        if handler_clone.is_async_dispatch() {
             handler_clone.new_packet_connection_ex(
                 ctx_clone,
                 session_for_handler,
                 Socksaddr::Ip(source),
                 Socksaddr::Ip(destination),
-                Some(Box::new(move |err| {
-                    session_for_close.notify_tracker_close(err.as_ref());
-                })),
+                Some(on_close),
             );
-        });
+        } else {
+            thread::spawn(move || {
+                handler_clone.new_packet_connection_ex(
+                    ctx_clone,
+                    session_for_handler,
+                    Socksaddr::Ip(source),
+                    Socksaddr::Ip(destination),
+                    Some(on_close),
+                );
+            });
+        }
     }
 }

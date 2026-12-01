@@ -507,6 +507,12 @@ impl Stack for Go {
     }
 }
 
+impl Drop for Go {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 impl Port for Go {
     fn port_id(&self) -> usize {
         self.inner.port_id()
@@ -790,6 +796,12 @@ impl Stack for GVisor {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for GVisor {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 
@@ -1428,6 +1440,12 @@ impl Stack for System {
     }
 }
 
+impl Drop for System {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 // ============================================================================
 // 4. `Mixed` Stack (`stack_mixed.go`)
 // ============================================================================
@@ -1558,6 +1576,12 @@ impl Stack for Mixed {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for Mixed {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 

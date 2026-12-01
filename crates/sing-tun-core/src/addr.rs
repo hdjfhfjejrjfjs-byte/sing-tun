@@ -190,9 +190,16 @@ pub fn has_next_address(prefix: IpPrefix, count: usize) -> bool {
     prefix.contains(check)
 }
 
-/// Mirrors `tun.BroadcastAddr(inet4Address)` from `stack.go`.
+/// Mirrors `tun.BroadcastAddr(inet4Address)` from `stack.go`
+/// (returns `None` for `/31` RFC 3021 point-to-point links and `/32` host prefixes where `bcast == prefix.addr()`).
 pub fn broadcast_addr(inet4_address: &[IpPrefix]) -> Option<Ipv4Addr> {
-    inet4_address.first().and_then(IpPrefix::broadcast_v4)
+    let first = inet4_address.first()?;
+    let bcast = first.broadcast_v4()?;
+    if IpAddr::V4(bcast) != first.addr() && first.bits() < 31 {
+        Some(bcast)
+    } else {
+        None
+    }
 }
 
 /// Endpoint address supporting both IP literals and domain names (`metadata.Socksaddr`).

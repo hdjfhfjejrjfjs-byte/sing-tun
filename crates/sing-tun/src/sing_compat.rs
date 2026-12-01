@@ -76,6 +76,82 @@ pub fn tun_cancel_from_sing(cancel: &sing::CancelToken) -> TunCancelToken {
     tun_tok
 }
 
+/// Native OS-reactor Tokio `AsyncRead + AsyncWrite + sing::AsyncStream` adapter wrapping
+/// a kernel `tokio::net::TcpStream` accepted by `SystemTcpAcceptor` or `RedirectServer`.
+pub struct TokioSystemTcpStream {
+    inner: tokio::net::TcpStream,
+    local: SocketAddr,
+    remote: SocketAddr,
+}
+
+impl TokioSystemTcpStream {
+    pub fn new(inner: tokio::net::TcpStream, local: SocketAddr, remote: SocketAddr) -> Self {
+        Self {
+            inner,
+            local,
+            remote,
+        }
+    }
+}
+
+impl AsyncRead for TokioSystemTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TokioSystemTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl AsyncStream for TokioSystemTcpStream {
+    fn local_addr(&self) -> io::Result<sing::Socksaddr> {
+        Ok(sing::Socksaddr::from_socket_addr(self.local))
+    }
+
+    fn remote_addr(&self) -> io::Result<sing::Socksaddr> {
+        Ok(sing::Socksaddr::from_socket_addr(self.remote))
+    }
+}
+
+/// Converts any `Box<dyn TcpStreamConn>` into a truly non-blocking `sing::BoxStream`.
+/// Must be called on or inside an active Tokio runtime so `tokio::net::TcpStream::from_std`
+/// registers kernel sockets directly with `kqueue` / `epoll` / `IOCP`.
+pub fn into_tokio_box_stream(mut conn: Box<dyn TcpStreamConn>) -> io::Result<BoxStream> {
+    let local = conn.local_addr();
+    let remote = conn.remote_addr();
+    if let Some(std_res) = conn.take_std_tcp_stream() {
+        let std_stream = std_res?;
+        std_stream.set_nonblocking(true)?;
+        let _ = std_stream.set_nodelay(true);
+        let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
+        return Ok(Box::new(TokioSystemTcpStream::new(
+            tokio_stream,
+            local,
+            remote,
+        )));
+    }
+    Ok(Box::new(TokioTunStream::new(conn, local, remote)))
+}
+
 /// Zero-thread Tokio `AsyncRead + AsyncWrite + sing::AsyncStream` adapter over any
 /// `sing_tun::TcpStreamConn` (such as `GoConn` or `Box<dyn TcpStreamConn>`).
 pub struct TokioTunStream<S> {
@@ -169,6 +245,16 @@ impl TokioUdpPacketConn {
 #[async_trait]
 impl AsyncPacketConn for TokioUdpPacketConn {
     async fn read_packet(&self, buf: &mut sing::PacketBuf) -> io::Result<sing::Socksaddr> {
+        if self.inner.supports_async_poll() {
+            let (payload, addr) = std::future::poll_fn(|cx| self.inner.poll_read_packet(cx))
+                .await
+                .map_err(tun_err_to_io)?;
+            if buf.free_len() < payload.len() {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short buffer"));
+            }
+            buf.extend(payload.len()).copy_from_slice(&payload);
+            return Ok(to_sing_socksaddr(&addr));
+        }
         match self.inner.try_read_packet() {
             Ok(Some((payload, addr))) => {
                 if buf.free_len() < payload.len() {
@@ -233,16 +319,14 @@ impl TokioGoUdpConn {
 #[async_trait]
 impl AsyncPacketConn for TokioGoUdpConn {
     async fn read_packet(&self, buf: &mut sing::PacketBuf) -> io::Result<sing::Socksaddr> {
-        let conn = Arc::clone(&self.inner);
-        let (payload, peer) = tokio::task::spawn_blocking(move || conn.wait_read_packet())
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .map_err(tun_err_to_io)?;
-        let bytes = payload.as_slice();
-        if buf.free_len() < bytes.len() {
+        let (payload, peer) =
+            std::future::poll_fn(|cx| UdpPacketConn::poll_read_packet(&*self.inner, cx))
+                .await
+                .map_err(tun_err_to_io)?;
+        if buf.free_len() < payload.len() {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "short buffer"));
         }
-        buf.extend(bytes.len()).copy_from_slice(bytes);
+        buf.extend(payload.len()).copy_from_slice(&payload);
         Ok(to_sing_socksaddr(&peer))
     }
 
@@ -323,6 +407,10 @@ impl<H: AsyncTunHandler> TokioHandlerBridge<H> {
 }
 
 impl<H: AsyncTunHandler> Handler for TokioHandlerBridge<H> {
+    fn is_async_dispatch(&self) -> bool {
+        true
+    }
+
     fn judge_flow(
         &self,
         protocol: u8,
@@ -359,10 +447,18 @@ impl<H: AsyncTunHandler> Handler for TokioHandlerBridge<H> {
         on_close: Option<CloseHandlerFunc>,
     ) {
         let handler = Arc::clone(&self.handler);
-        let stream: BoxStream = Box::new(TokioTunStream::from_boxed(conn));
         let src = to_sing_socksaddr(&source);
         let dst = to_sing_socksaddr(&destination);
         self.runtime.spawn(async move {
+            let stream = match into_tokio_box_stream(conn) {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(cb) = on_close {
+                        cb(Some(TunError::Io(e)));
+                    }
+                    return;
+                }
+            };
             let cancel = sing::CancelToken::new();
             if ctx.is_cancelled() {
                 cancel.cancel();
@@ -608,5 +704,118 @@ mod tests {
 
         client_stack.close().unwrap();
         proxy_stack.close().unwrap();
+    }
+
+    struct RelayToUpstreamHandler {
+        upstream_addr: SocketAddr,
+    }
+
+    #[async_trait]
+    impl AsyncTunHandler for RelayToUpstreamHandler {
+        async fn handle_tcp_connection(
+            &self,
+            _cancel: sing::CancelToken,
+            mut inbound_stream: BoxStream,
+            _source: sing::Socksaddr,
+            _destination: sing::Socksaddr,
+        ) -> io::Result<()> {
+            let mut upstream = tokio::net::TcpStream::connect(self.upstream_addr).await?;
+            let _ = tokio::io::copy_bidirectional(&mut inbound_stream, &mut upstream).await?;
+            Ok(())
+        }
+
+        async fn handle_udp_connection(
+            &self,
+            _cancel: sing::CancelToken,
+            conn: ArcPacketConn,
+            _source: sing::Socksaddr,
+            _destination: sing::Socksaddr,
+        ) -> io::Result<()> {
+            let mut buf = sing::PacketBuf::new_packet();
+            let peer = conn.read_packet(&mut buf).await?;
+            conn.write_packet(buf, &peer).await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn system_tcp_stream_copy_bidirectional_never_starves_tokio_workers() {
+        // Upstream server simulating Trojan/TLS: reads ClientHello, pauses briefly while inbound
+        // has Recv-Q=0, then sends a 5 KB ServerHello, then reads HTTP request and sends reply.
+        let upstream_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_lis.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut srv, _)) = upstream_lis.accept().await {
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 12];
+                    if srv.read_exact(&mut hello).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(&hello, b"CLIENT_HELLO");
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let server_hello = vec![0xABu8; 5336];
+                    if srv.write_all(&server_hello).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 8];
+                    if srv.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(&req, b"GET / OK");
+                    let _ = srv.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let _ = srv.shutdown().await;
+                });
+            }
+        });
+
+        let bridge = TokioHandlerBridge::new(
+            tokio::runtime::Handle::current(),
+            Arc::new(RelayToUpstreamHandler { upstream_addr }),
+        );
+
+        // Simulate SystemTcpAcceptor delivering 16 concurrent blocking `StdTcpStreamConn`s
+        // onto a 2-worker Tokio runtime (8x oversubscription!).
+        let nat_lis = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nat_addr = nat_lis.local_addr().unwrap();
+        let bridge_accept = Arc::clone(&bridge);
+        std::thread::spawn(move || {
+            for _ in 0..16 {
+                let (std_srv, peer) = nat_lis.accept().unwrap();
+                let _ = std_srv.set_nonblocking(false);
+                let conn = sing_tun_stack::StdTcpStreamConn::new(std_srv).unwrap();
+                bridge_accept.new_connection_ex(
+                    TunCancelToken::new(),
+                    Box::new(conn),
+                    TunSocksaddr::Ip(peer),
+                    TunSocksaddr::Ip(upstream_addr),
+                    None,
+                );
+            }
+        });
+
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            tasks.push(tokio::spawn(async move {
+                let mut cli = tokio::net::TcpStream::connect(nat_addr).await.unwrap();
+                cli.write_all(b"CLIENT_HELLO").await.unwrap();
+                // Client now waits for 5,336-byte ServerHello while `inbound_stream` has Recv-Q=0!
+                let mut sh = vec![0u8; 5336];
+                cli.read_exact(&mut sh).await.unwrap();
+                assert!(sh.iter().all(|&b| b == 0xAB));
+                cli.write_all(b"GET / OK").await.unwrap();
+                let mut resp = Vec::new();
+                cli.read_to_end(&mut resp).await.unwrap();
+                assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n");
+            }));
+        }
+
+        // Verify all 16 relays + runtime timer complete within 2 seconds without starving the 2 workers!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .expect("Tokio worker threads must never block in StdTcpStreamConn::poll_read");
     }
 }
