@@ -9,3 +9,8 @@ AGENTS.md
 /archive/
 /target/
 /rust/target/
+
+# Standardized OS & build hygiene
+._*
+*.swp
+.idea/
