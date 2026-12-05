@@ -17,8 +17,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/hdjfhfjejrjfjs-byte/sing-tun"
-rust-version = "1.80"
 
 [workspace.dependencies]
 sing-tun-proto = { path = "crates/sing-tun-proto" }

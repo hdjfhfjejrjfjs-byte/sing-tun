@@ -13,5 +13,7 @@ futures-io.workspace = true
 futures-task.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
-rand.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rand.workspace = true

@@ -7,10 +7,12 @@ license.workspace = true
 [dependencies]
 sing-tun-core.workspace = true
 sing-tun-proto.workspace = true
-sing-tun-monitor.workspace = true
 bitflags.workspace = true
 futures-io.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+sing-tun-monitor.workspace = true

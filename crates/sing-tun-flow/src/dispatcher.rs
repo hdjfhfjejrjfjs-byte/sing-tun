@@ -2207,7 +2207,8 @@ impl PortReturn {
             return None;
         }
 
-        if let Some(inner) = packet.get_mut(range) {
+        {
+            let inner = packet.get_mut(range)?;
             rewrite_embedded_inner_source(
                 inner,
                 &embedded,
@@ -2224,8 +2225,6 @@ impl PortReturn {
                     flow.dnat_port,
                 );
             }
-        } else {
-            return None;
         }
 
         if parsed.ip_version == IPV4_VERSION {

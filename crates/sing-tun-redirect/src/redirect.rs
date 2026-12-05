@@ -104,9 +104,9 @@ mod linux_impl {
     };
     use crate::route::{
         calculate_redirect_route_changes, choose_route_table_index, cleanup_stale_route_rules,
-        current_redirect_interfaces, default_destination, flush_route_table, tproxy_route_rule,
-        LinuxNetlinkRouteBackend, RouteBackend, RtRoute, RtRule, AF_INET6_U8, AF_INET_U8,
-        REDIRECT_ROUTE_RULE_PRIORITY, RTN_LOCAL_U8, RT_SCOPE_HOST,
+        current_redirect_interfaces, default_destination, flush_route_table, select_tunnel_routes,
+        tproxy_route_rule, LinuxNetlinkRouteBackend, RouteBackend, RtRoute, RtRule, AF_INET6_U8,
+        AF_INET_U8, REDIRECT_ROUTE_RULE_PRIORITY, RTN_LOCAL_U8, RT_SCOPE_HOST,
     };
     use crate::server::{configure_custom_transparent_listener_fd, RedirectServer};
 
@@ -325,10 +325,30 @@ mod linux_impl {
             Ok(())
         }
 
+        fn with_tunnel_routes(
+            &self,
+            mut local: Vec<IpPrefix>,
+            interfaces: &[sing_tun_core::NetInterface],
+            dedup: bool,
+        ) -> Vec<IpPrefix> {
+            if TargetOs::current() == TargetOs::Android {
+                return local;
+            }
+            let backend = LinuxNetlinkRouteBackend::new();
+            let main_routes = backend.main_unicast_routes(&*self.logger);
+            for pfx in select_tunnel_routes(&main_routes, interfaces, &self.tun_options.name) {
+                if !dedup || !local.contains(&pfx) {
+                    local.push(pfx);
+                }
+            }
+            local
+        }
+
         fn setup_nftables_locked(&self, st: &mut MutableState) -> Result<()> {
             self.interface_finder.update()?;
             let interfaces = self.interface_finder.interfaces()?;
-            st.local_addresses = collect_local_addresses(&interfaces, false);
+            st.local_addresses =
+                self.with_tunnel_routes(collect_local_addresses(&interfaces, false), &interfaces, false);
 
             let cfg = NftBuildConfig {
                 table_name: &self.table_name,
@@ -752,7 +772,8 @@ mod linux_impl {
         fn setup_iptables_locked(&self, st: &mut MutableState) -> Result<()> {
             self.interface_finder.update()?;
             let interfaces = self.interface_finder.interfaces()?;
-            st.local_addresses = collect_local_addresses(&interfaces, true);
+            st.local_addresses =
+                self.with_tunnel_routes(collect_local_addresses(&interfaces, true), &interfaces, true);
 
             let disabled_bin =
                 if self.tun_options.strict_route && (st.enable_ipv4 != st.enable_ipv6) {
@@ -791,7 +812,8 @@ mod linux_impl {
             let mut st = self.state.lock();
             self.interface_finder.update()?;
             let interfaces = self.interface_finder.interfaces()?;
-            let new_local = collect_local_addresses(&interfaces, false);
+            let new_local =
+                self.with_tunnel_routes(collect_local_addresses(&interfaces, false), &interfaces, false);
             if new_local != st.local_addresses {
                 let updated_sets = build_local_address_sets_update(
                     &self.table_name,
@@ -817,7 +839,8 @@ mod linux_impl {
             let mut st = self.state.lock();
             self.interface_finder.update()?;
             let interfaces = self.interface_finder.interfaces()?;
-            let new_local = collect_local_addresses(&interfaces, true);
+            let new_local =
+                self.with_tunnel_routes(collect_local_addresses(&interfaces, true), &interfaces, true);
             if new_local != st.local_addresses {
                 let mut exec = SystemIptablesExecutor;
                 refresh_local_chains(

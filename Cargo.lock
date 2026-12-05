@@ -693,7 +693,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sing"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "sing-control",
  "sing-core",
@@ -709,7 +709,7 @@ dependencies = [
 [[package]]
 name = "sing-control"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "libc",
@@ -723,7 +723,7 @@ dependencies = [
 [[package]]
 name = "sing-core"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "base64",
  "bytes",
@@ -734,7 +734,6 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror",
  "tokio",
  "tokio-util",
 ]
@@ -742,7 +741,7 @@ dependencies = [
 [[package]]
 name = "sing-domain"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "sing-core",
 ]
@@ -750,7 +749,7 @@ dependencies = [
 [[package]]
 name = "sing-http-proxy"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "base64",
@@ -762,7 +761,7 @@ dependencies = [
 [[package]]
 name = "sing-io"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -773,7 +772,7 @@ dependencies = [
 [[package]]
 name = "sing-ntp"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "parking_lot",
  "rand",
@@ -785,7 +784,7 @@ dependencies = [
 [[package]]
 name = "sing-socks"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "sing-core",
@@ -796,7 +795,7 @@ dependencies = [
 [[package]]
 name = "sing-tls"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "rama-boring",
@@ -840,13 +839,8 @@ dependencies = [
 name = "sing-tun-core"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
- "bitflags",
- "bytes",
  "futures-io",
- "futures-task",
  "libc",
- "parking_lot",
  "thiserror",
 ]
 
@@ -960,7 +954,7 @@ dependencies = [
 [[package]]
 name = "sing-uot"
 version = "0.1.0"
-source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#c4b559a95d3fe39a4d413ba8e934bd73f97352b2"
+source = "git+https://github.com/hdjfhfjejrjfjs-byte/sing.git?branch=v5#069443d758d5066b9a6873b1c60bf45f9fba867e"
 dependencies = [
  "async-trait",
  "sing-core",

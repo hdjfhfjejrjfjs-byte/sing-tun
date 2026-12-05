@@ -757,7 +757,7 @@ impl<'a> RecursiveDnsServer<'a> {
             return Err(NdpOptionError::MalformedBody);
         }
         let mut out = Vec::with_capacity(addrs_buf.len() / IPV6_ADDRESS_SIZE);
-        for chunk in addrs_buf.chunks_exact(IPV6_ADDRESS_SIZE) {
+        for chunk in addrs_buf.as_chunks::<IPV6_ADDRESS_SIZE>().0 {
             let addr = Address::from_slice(chunk);
             if !is_v6_unicast_address(addr) {
                 return Err(NdpOptionError::MalformedBody);
@@ -777,7 +777,7 @@ impl<'a> RecursiveDnsServer<'a> {
         if (addrs_buf.len() & (IPV6_ADDRESS_SIZE - 1)) != 0 {
             return Err(NdpOptionError::MalformedBody);
         }
-        for chunk in addrs_buf.chunks_exact(IPV6_ADDRESS_SIZE) {
+        for chunk in addrs_buf.as_chunks::<IPV6_ADDRESS_SIZE>().0 {
             if !is_v6_unicast_address(Address::from_slice(chunk)) {
                 return Err(NdpOptionError::MalformedBody);
             }

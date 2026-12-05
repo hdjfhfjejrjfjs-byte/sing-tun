@@ -52,11 +52,11 @@ const fn fold_u128(acc: u128) -> u16 {
 /// `initial` must have been computed over an even number of bytes.
 pub fn checksum_default(buf: &[u8], initial: u16) -> u16 {
     let mut acc = initial as u128;
-    let mut chunks = buf.chunks_exact(2);
-    for pair in &mut chunks {
-        acc += u16::from_be_bytes([pair[0], pair[1]]) as u128;
+    let (chunks, rem_slice) = buf.as_chunks::<2>();
+    for pair in chunks {
+        acc += u16::from_be_bytes(*pair) as u128;
     }
-    if let [rem] = chunks.remainder() {
+    if let [rem] = rem_slice {
         acc += (*rem as u128) << 8;
     }
     fold_u128(acc)
@@ -76,8 +76,8 @@ pub fn checksum(buf: &[u8], initial: u16) -> u16 {
     let mut a2 = 0u128;
     let mut a3 = 0u128;
 
-    let mut chunks64 = buf.chunks_exact(64);
-    for c in &mut chunks64 {
+    let (chunks64, rem64) = buf.as_chunks::<64>();
+    for c in chunks64 {
         let w0 = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as u128;
         let w1 = u64::from_ne_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as u128;
         let w2 =
@@ -100,12 +100,10 @@ pub fn checksum(buf: &[u8], initial: u16) -> u16 {
     }
 
     let mut tail = 0u128;
-    let mut chunks8 = chunks64.remainder().chunks_exact(8);
-    for c in &mut chunks8 {
-        tail += u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as u128;
+    let (chunks8, mut rem) = rem64.as_chunks::<8>();
+    for c in chunks8 {
+        tail += u64::from_ne_bytes(*c) as u128;
     }
-
-    let mut rem = chunks8.remainder();
     if rem.len() >= 4 {
         tail += u32::from_ne_bytes([rem[0], rem[1], rem[2], rem[3]]) as u128;
         rem = &rem[4..];

@@ -198,10 +198,7 @@ impl<V: Clone> FragmentTable<V> {
         now_ns: i64,
     ) -> Option<FragmentEntry<V>> {
         let mut guard = self.inner.lock();
-        let expired = match guard.entries.get(key) {
-            None => return None,
-            Some(entry) => entry.deadline_ns < now_ns,
-        };
+        let expired = guard.entries.get(key)?.deadline_ns < now_ns;
         if expired {
             guard.entries.remove(key);
             return None;

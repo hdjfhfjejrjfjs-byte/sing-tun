@@ -1306,8 +1306,7 @@ impl RangeSet {
 
     /// Returns the first intersection `[overlap_start, overlap_end)` with `[start, end)`, if any.
     pub fn overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
-        for idx in 0..self.count {
-            let candidate = self.ranges[idx];
+        for &candidate in self.ranges.iter().take(self.count) {
             if candidate.end <= start || candidate.start >= end {
                 continue;
             }
@@ -1319,8 +1318,8 @@ impl RangeSet {
     /// Total out-of-order payload bytes buffered across all intervals.
     pub fn bytes(&self) -> u64 {
         let mut total = 0u64;
-        for idx in 0..self.count {
-            total += self.ranges[idx].end - self.ranges[idx].start;
+        for r in self.ranges.iter().take(self.count) {
+            total += r.end - r.start;
         }
         total
     }
@@ -1358,11 +1357,10 @@ impl RangeSet {
             }
         }
 
-        for idx in 0..self.count {
+        for &r in self.ranges.iter().take(self.count) {
             if emitted >= limit {
                 break;
             }
-            let r = self.ranges[idx];
             if r.start == r.end || out[base..emitted].iter().any(|b| b.start == r.start) {
                 continue;
             }

@@ -360,11 +360,10 @@ pub fn parse_nameserver_addr(
         let rest = after_open[close_idx + 1..].trim();
         if rest.is_empty() {
             (inside, None)
-        } else if let Some(port_str) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('#')) {
+        } else {
+            let port_str = rest.strip_prefix(':').or_else(|| rest.strip_prefix('#'))?;
             let p = port_str.parse::<u16>().ok()?;
             (inside, Some(p))
-        } else {
-            return None;
         }
     } else if let Some((h, p_str)) = s.rsplit_once('#') {
         let p = p_str.parse::<u16>().ok()?;

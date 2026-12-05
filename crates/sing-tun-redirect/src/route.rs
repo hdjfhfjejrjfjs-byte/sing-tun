@@ -45,7 +45,10 @@ const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_PREFSRC: u16 = 7;
+const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
+
+pub const RT_TABLE_MAIN: u32 = 254;
 
 const FRA_DST: u16 = 1;
 const FRA_SRC: u16 = 2;
@@ -247,6 +250,108 @@ impl RouteBackend for MockRouteBackend {
         }
         Ok(())
     }
+}
+
+/// Main routing table destination and egress link indices (`hMainRoute`, `d760980`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainRoute {
+    pub destination: IpPrefix,
+    pub links: Vec<u32>,
+}
+
+/// Selects main-table route destinations carried exclusively over point-to-point tunnel
+/// interfaces other than our own `tun_name` (`hTunnelRoutes`, `d760980` / `hiddify-app#2489`).
+pub fn select_tunnel_routes(
+    routes: &[MainRoute],
+    interfaces: &[NetInterface],
+    tun_name: &str,
+) -> Vec<IpPrefix> {
+    let tunnels: HashSet<u32> = interfaces
+        .iter()
+        .filter(|it| (it.flags & NetInterface::FLAG_POINT_TO_POINT) != 0 && it.name != tun_name)
+        .map(|it| it.index)
+        .collect();
+    if tunnels.is_empty() {
+        return Vec::new();
+    }
+
+    let mut prefixes = Vec::new();
+    for route in routes {
+        if route.destination.bits() == 0 || route.links.is_empty() {
+            continue;
+        }
+        if route.links.iter().all(|link| tunnels.contains(link)) {
+            prefixes.push(route.destination.masked());
+        }
+    }
+    prefixes.sort_by(|a, b| a.addr().cmp(&b.addr()).then_with(|| a.bits().cmp(&b.bits())));
+    prefixes.dedup();
+    prefixes
+}
+
+/// Decodes a Linux `RTM_NEWROUTE` payload (including `RTA_MULTIPATH` hops) into `(table, MainRoute)`
+/// when `rtm_type == RTN_UNICAST` and a non-empty destination is present (`hMainRoutes`, `d760980`).
+pub fn decode_main_route_nlmsg(payload: &[u8]) -> Option<(u32, MainRoute)> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let family = payload[0];
+    let dst_len = payload[1];
+    let mut table = u32::from(payload[4]);
+    let route_type = payload[7];
+    if route_type != RTN_UNICAST || dst_len == 0 {
+        return None;
+    }
+
+    let mut dst_ip = None;
+    let mut links = Vec::new();
+    for (t, v) in iter_nlas(&payload[12..]) {
+        match t {
+            RTA_DST => dst_ip = parse_ip_bytes(family, v),
+            RTA_OIF if v.len() >= 4 => {
+                let idx = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+                if idx > 0 {
+                    links.push(idx);
+                }
+            }
+            RTA_MULTIPATH => {
+                let mut mp = v;
+                while mp.len() >= 8 {
+                    let rtnh_len = u16::from_ne_bytes([mp[0], mp[1]]) as usize;
+                    if rtnh_len < 8 || rtnh_len > mp.len() {
+                        break;
+                    }
+                    let ifindex = i32::from_ne_bytes([mp[4], mp[5], mp[6], mp[7]]);
+                    if ifindex > 0 {
+                        links.push(ifindex as u32);
+                    }
+                    let step = nl_align(rtnh_len);
+                    if step >= mp.len() {
+                        break;
+                    }
+                    mp = &mp[step..];
+                }
+            }
+            RTA_TABLE if v.len() >= 4 => {
+                table = u32::from_ne_bytes([v[0], v[1], v[2], v[3]]);
+            }
+            _ => {}
+        }
+    }
+
+    let ip = dst_ip?;
+    let unmapped = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    };
+    let dst = IpPrefix::new(unmapped, dst_len).ok()?;
+    Some((
+        table,
+        MainRoute {
+            destination: dst,
+            links,
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -820,6 +925,28 @@ mod linux_rt {
             }
         }
 
+        /// Lists `RT_TABLE_MAIN` unicast routes across IPv4 and IPv6 (`hWithTunnelRoutes`, `d760980`).
+        pub fn main_unicast_routes(&self, logger: &dyn sing_tun_core::Logger) -> Vec<MainRoute> {
+            let mut routes = Vec::new();
+            for fam in [AF_INET_U8, AF_INET6_U8] {
+                match self.dump(RTM_GETROUTE, fam) {
+                    Ok(payloads) => {
+                        for p in &payloads {
+                            if let Some((table, mr)) = decode_main_route_nlmsg(p) {
+                                if table == RT_TABLE_MAIN {
+                                    routes.push(mr);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        logger.debug(&format!("list main routes: {err}"));
+                    }
+                }
+            }
+            routes
+        }
+
         fn open_rt_socket(&self) -> Result<i32> {
             // SAFETY: open `AF_NETLINK` `NETLINK_ROUTE` socket.
             let fd = unsafe {
@@ -1055,3 +1182,72 @@ mod linux_rt {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux_rt::LinuxNetlinkRouteBackend;
+
+#[cfg(test)]
+mod tunnel_route_tests {
+    use super::*;
+
+    #[test]
+    fn test_select_tunnel_routes_hiddify_d760980() {
+        let iface = |index: u32, name: &str, flags: u32| NetInterface {
+            index,
+            mtu: 1500,
+            name: name.to_string(),
+            hardware_addr: None,
+            flags,
+            addresses: Vec::new(),
+        };
+        let interfaces = vec![
+            iface(1, "lo", NetInterface::FLAG_LOOPBACK | NetInterface::FLAG_UP),
+            iface(2, "eth0", NetInterface::FLAG_BROADCAST | NetInterface::FLAG_UP),
+            iface(3, "tun0", NetInterface::FLAG_POINT_TO_POINT | NetInterface::FLAG_UP),
+            iface(4, "hiddify-tun", NetInterface::FLAG_POINT_TO_POINT | NetInterface::FLAG_UP),
+            iface(5, "wg0", NetInterface::FLAG_POINT_TO_POINT | NetInterface::FLAG_UP),
+        ];
+        let pfx = |s: &str| s.parse::<IpPrefix>().unwrap();
+        let routes = vec![
+            MainRoute { destination: pfx("0.0.0.0/0"), links: vec![2] },
+            MainRoute { destination: pfx("192.168.1.0/24"), links: vec![2] },
+            MainRoute { destination: pfx("100.64.0.0/10"), links: vec![2] }, // DHCP option 121 over eth0
+            MainRoute { destination: pfx("10.10.1.7/16"), links: vec![3] }, // OpenVPN, host bits set
+            MainRoute { destination: pfx("10.200.205.0/25"), links: vec![3] }, // OpenVPN subnet
+            MainRoute { destination: pfx("172.19.0.0/30"), links: vec![4] }, // our own TUN
+            MainRoute { destination: pfx("fd00:1::/64"), links: vec![5] }, // WireGuard IPv6
+            MainRoute { destination: pfx("10.30.0.0/16"), links: vec![3, 5] }, // multipath, both tunnels
+            MainRoute { destination: pfx("10.40.0.0/16"), links: vec![3, 2] }, // multipath, one hop non-tunnel
+            MainRoute { destination: pfx("10.50.0.0/16"), links: vec![9] }, // vanished interface
+            MainRoute { destination: pfx("10.60.0.0/16"), links: vec![] }, // blackhole
+            MainRoute { destination: pfx("10.10.0.0/16"), links: vec![3] }, // duplicate
+            MainRoute { destination: pfx("::/0"), links: vec![5] }, // default route over tunnel
+        ];
+
+        assert_eq!(
+            select_tunnel_routes(&routes, &interfaces, "hiddify-tun"),
+            vec![
+                pfx("10.10.0.0/16"),
+                pfx("10.30.0.0/16"),
+                pfx("10.200.205.0/25"),
+                pfx("fd00:1::/64"),
+            ]
+        );
+        assert!(select_tunnel_routes(&routes, &[], "hiddify-tun").is_empty());
+
+        // Verify `decode_main_route_nlmsg` parses `RTA_MULTIPATH` hops cleanly on all platforms.
+        let mut attrs = Vec::new();
+        push_nla(&mut attrs, RTA_DST, &[10, 30, 0, 0]);
+        push_nla(&mut attrs, RTA_TABLE, &RT_TABLE_MAIN.to_ne_bytes());
+        let mut mp = Vec::new();
+        for ifidx in [3i32, 5i32] {
+            mp.extend_from_slice(&8u16.to_ne_bytes());
+            mp.extend_from_slice(&[0u8, 0u8]);
+            mp.extend_from_slice(&ifidx.to_ne_bytes());
+        }
+        push_nla(&mut attrs, RTA_MULTIPATH, &mp);
+        let mut payload = vec![AF_INET_U8, 16, 0, 0, 254, RTPROT_BOOT, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0, 0, 0, 0];
+        payload.extend_from_slice(&attrs);
+        let (tbl, parsed) = decode_main_route_nlmsg(&payload).unwrap();
+        assert_eq!(tbl, RT_TABLE_MAIN);
+        assert_eq!(parsed.destination, pfx("10.30.0.0/16"));
+        assert_eq!(parsed.links, vec![3, 5]);
+    }
+}
