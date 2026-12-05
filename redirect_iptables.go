@@ -208,11 +208,11 @@ func (r *autoRedirect) findLocalAddresses() ([]netip.Prefix, error) {
 	if err != nil {
 		return nil, E.Cause(err, "update interfaces")
 	}
-	return common.Uniq(common.FlatMap(r.interfaceFinder.Interfaces(), func(it control.Interface) []netip.Prefix {
+	return common.Uniq(r.hWithTunnelRoutes(common.FlatMap(r.interfaceFinder.Interfaces(), func(it control.Interface) []netip.Prefix { //H: routes through another VPN's tunnel stay out (hiddify-app #2489)
 		return common.Map(common.Filter(it.Addresses, func(prefix netip.Prefix) bool {
 			return it.Name == "lo" || prefix.Addr().IsGlobalUnicast()
 		}), netip.Prefix.Masked)
-	})), nil
+	}))), nil //H
 }
 
 func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresses []netip.Prefix) error {

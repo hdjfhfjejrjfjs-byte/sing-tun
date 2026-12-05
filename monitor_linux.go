@@ -127,9 +127,13 @@ func isNetworkUpdate(buffer []byte) bool {
 		if message.Header.Type != unix.RTM_NEWROUTE && message.Header.Type != unix.RTM_DELROUTE {
 			return true
 		}
-		if nl.DeserializeRtMsg(message.Data).Dst_len == 0 {
+		routeMessage := nl.DeserializeRtMsg(message.Data) //H
+		if routeMessage.Dst_len == 0 {                    //H
 			return true
 		}
+		if routeMessage.Table == unix.RT_TABLE_MAIN && routeMessage.Protocol <= unix.RTPROT_STATIC { //H: a VPN's route through its tunnel, which auto_redirect leaves out (hTunnelRoutes)
+			return true //H
+		} //H
 		attributes, err := syscall.ParseNetlinkRouteAttr(&message)
 		if err != nil {
 			return true

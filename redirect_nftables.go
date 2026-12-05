@@ -47,6 +47,7 @@ func (r *autoRedirect) setupNFTables(addresses routeAddresses) error {
 			return it.Name == "lo" || prefix.Addr().IsGlobalUnicast() || (!r.fibAddrType && prefix.Addr().IsLinkLocalUnicast())
 		})
 	})
+	r.localAddresses = r.hWithTunnelRoutes(r.localAddresses) //H: routes through another VPN's tunnel stay out (hiddify-app #2489)
 	err = r.nftablesCreateLocalAddressSets(nft, table, r.localAddresses, nil)
 	if err != nil {
 		return E.Cause(err, "create local address sets")
@@ -390,6 +391,7 @@ func (r *autoRedirect) nftablesUpdateLocalAddressSet() error {
 			return it.Name == "lo" || prefix.Addr().IsGlobalUnicast() || (!r.fibAddrType && prefix.Addr().IsLinkLocalUnicast())
 		})
 	})
+	newLocalAddresses = r.hWithTunnelRoutes(newLocalAddresses) //H
 	if slices.Equal(newLocalAddresses, r.localAddresses) {
 		return nil
 	}
