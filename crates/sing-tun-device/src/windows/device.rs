@@ -97,24 +97,83 @@ fn load_wintun_api() -> Result<&'static WintunApi> {
             )
         };
         if hmod == 0 {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+
             let digest = md5_digest(WINTUN_DLL_BYTES);
             let mut hex = String::with_capacity(32);
             for b in digest {
                 use std::fmt::Write as _;
                 let _ = write!(&mut hex, "{b:02x}");
             }
-            let dll_path = std::env::temp_dir().join(format!(
-                "sing-tun-wintun-{}-{hex}.dll",
-                std::env::consts::ARCH
-            ));
-            if !dll_path.exists() {
-                fs::write(&dll_path, WINTUN_DLL_BYTES).map_err(|e| {
-                    format!("extract embedded wintun.dll to {}: {e}", dll_path.display())
+
+            let file_name = format!("sing-tun-wintun-{}-{hex}.dll", std::env::consts::ARCH);
+            let target_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .filter(|d| {
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(d.join(".wintun_probe"))
+                        .map(|f| {
+                            drop(f);
+                            let _ = fs::remove_file(d.join(".wintun_probe"));
+                            true
+                        })
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    let pd = std::env::var_os("ProgramData")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"))
+                        .join("Hiddify")
+                        .join("wintun");
+                    fs::create_dir_all(&pd).ok().map(|()| pd)
+                })
+                .unwrap_or_else(std::env::temp_dir);
+
+            let dll_path = target_dir.join(&file_name);
+            let needs_write = match fs::read(&dll_path) {
+                Ok(existing) => existing.as_slice() != WINTUN_DLL_BYTES,
+                Err(_) => true,
+            };
+            if needs_write {
+                let stage_path = target_dir.join(format!("{file_name}.{}.tmp", std::process::id()));
+                fs::write(&stage_path, WINTUN_DLL_BYTES).map_err(|e| {
+                    format!("extract embedded wintun.dll to {}: {e}", stage_path.display())
                 })?;
+                if fs::rename(&stage_path, &dll_path).is_err() {
+                    let _ = fs::remove_file(&stage_path);
+                    fs::write(&dll_path, WINTUN_DLL_BYTES).map_err(|e| {
+                        format!("write embedded wintun.dll to {}: {e}", dll_path.display())
+                    })?;
+                }
             }
+
+            // Hold an exclusive-write-deny handle (`FILE_SHARE_READ` only) while verifying bytes
+            // and calling `LoadLibraryExW`, eliminating any `%TEMP%` TOCTOU swap window.
+            let mut locked_file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&dll_path)
+                .map_err(|e| format!("lock wintun.dll at {}: {e}", dll_path.display()))?;
+            let mut verified = Vec::with_capacity(WINTUN_DLL_BYTES.len());
+            locked_file
+                .read_to_end(&mut verified)
+                .map_err(|e| format!("verify wintun.dll at {}: {e}", dll_path.display()))?;
+            if verified.as_slice() != WINTUN_DLL_BYTES {
+                return Err(format!(
+                    "integrity mismatch in extracted wintun.dll at {}",
+                    dll_path.display()
+                ));
+            }
+
             let wide_path = to_utf16_nul(&dll_path.to_string_lossy());
-            // SAFETY: loading extracted signed official `wintun.dll`.
+            // SAFETY: loading byte-verified official signed `wintun.dll` while holding read-share lock.
             hmod = unsafe { LoadLibraryExW(wide_path.as_ptr(), 0, LOAD_WITH_ALTERED_SEARCH_PATH) };
+            drop(locked_file);
             if hmod == 0 {
                 // SAFETY: `GetLastError` immediately after `LoadLibraryExW`.
                 let code = unsafe { GetLastError() };
