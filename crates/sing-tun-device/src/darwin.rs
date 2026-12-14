@@ -406,6 +406,8 @@ mod imp {
     struct RouteState {
         options: Options,
         route_set: bool,
+        #[cfg(target_os = "macos")]
+        saved_dns: Vec<(String, Vec<String>)>,
     }
 
     /// Native macOS / iOS UTUN device implementing [`Tun`] and [`DarwinTUN`]
@@ -511,6 +513,8 @@ mod imp {
                 state: Mutex::new(RouteState {
                     options,
                     route_set: false,
+                    #[cfg(target_os = "macos")]
+                    saved_dns: Vec::new(),
                 }),
                 closed: AtomicBool::new(false),
             })
@@ -1271,6 +1275,7 @@ mod imp {
                 Err(err) => return Err(err),
             }
         }
+        apply_macos_tun_dns(st);
         flush_dns_cache();
         st.route_set = true;
         Ok(())
@@ -1287,6 +1292,7 @@ mod imp {
             return Ok(());
         }
         st.route_set = false;
+        restore_macos_tun_dns(st);
         let route_ranges = build_auto_route_ranges_for_os(&st.options, TargetOs::Darwin, false)?;
         let gw4 = IpAddr::V4(st.options.inet4_gateway_addr_for_os(TargetOs::Darwin));
         let gw6 = IpAddr::V6(st.options.inet6_gateway_addr_for_os(TargetOs::Darwin));
@@ -1401,11 +1407,183 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
+    fn is_synthetic_tun_dns(ip: &str, target_tun_dns: &str) -> bool {
+        let trimmed = ip.trim();
+        trimmed == target_tun_dns
+            || matches!(
+                trimmed,
+                "172.19.0.2" | "172.18.0.2" | "fdfe:dcba:9876::2"
+            )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn parse_scutil_primary_interface(output: &str) -> Option<String> {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("PrimaryInterface") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    let iface = val.trim();
+                    if !iface.is_empty() {
+                        return Some(iface.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn parse_networkserviceorder(output: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut pending_service: Option<String> = None;
+        for raw in output.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('(') {
+                if let Some((prefix, tail)) = rest.split_once(')') {
+                    let prefix = prefix.trim();
+                    if prefix.chars().all(|c| c.is_ascii_digit()) && !prefix.is_empty() {
+                        let svc = tail.trim();
+                        if !svc.is_empty() && !svc.starts_with('*') {
+                            pending_service = Some(svc.to_string());
+                        } else {
+                            pending_service = None;
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(svc) = pending_service.take() {
+                if let Some(idx) = line.find("Device:") {
+                    let dev = line[idx + "Device:".len()..]
+                        .trim()
+                        .trim_end_matches(')')
+                        .trim();
+                    if !dev.is_empty() {
+                        out.push((svc, dev.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    fn parse_getdnsservers(output: &str) -> Vec<String> {
+        let mut servers = Vec::new();
+        for raw in output.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.contains("There aren't any DNS Servers") {
+                continue;
+            }
+            if line.parse::<IpAddr>().is_ok() {
+                servers.push(line.to_string());
+            }
+        }
+        servers
+    }
+
+    #[cfg(target_os = "macos")]
+    fn detect_primary_macos_service() -> Option<String> {
+        let sc_out = Command::new("/usr/sbin/scutil")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .and_then(|mut child| {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = std::io::Write::write_all(
+                        &mut stdin,
+                        b"show State:/Network/Global/IPv4\n",
+                    );
+                }
+                child.wait_with_output()
+            })
+            .ok()?;
+        let primary_iface =
+            parse_scutil_primary_interface(&String::from_utf8_lossy(&sc_out.stdout))?;
+        let order_out = Command::new("/usr/sbin/networksetup")
+            .arg("-listnetworkserviceorder")
+            .output()
+            .ok()?;
+        if !order_out.status.success() {
+            return None;
+        }
+        let pairs = parse_networkserviceorder(&String::from_utf8_lossy(&order_out.stdout));
+        pairs
+            .into_iter()
+            .find(|(_, dev)| dev == &primary_iface)
+            .map(|(svc, _)| svc)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_macos_tun_dns(st: &mut RouteState) {
+        if !st.options.auto_route || st.options.file_descriptor > 0 {
+            return;
+        }
+        let Ok(dns_v4) = st.options.inet4_dns_address() else {
+            return;
+        };
+        let Some(target_ip) = dns_v4.first().map(|ip| ip.to_string()) else {
+            return;
+        };
+        let Some(service) = detect_primary_macos_service() else {
+            return;
+        };
+        let current_out = match Command::new("/usr/sbin/networksetup")
+            .args(["-getdnsservers", &service])
+            .output()
+        {
+            Ok(out) if out.status.success() => out,
+            _ => return,
+        };
+        let current_servers = parse_getdnsservers(&String::from_utf8_lossy(&current_out.stdout));
+        if current_servers.len() == 1 && current_servers[0] == target_ip {
+            return;
+        }
+        if !st.saved_dns.iter().any(|(svc, _)| svc == &service) {
+            let orig: Vec<String> = current_servers
+                .into_iter()
+                .filter(|ip| !is_synthetic_tun_dns(ip, &target_ip))
+                .collect();
+            st.saved_dns.push((service.clone(), orig));
+        }
+        let _ = Command::new("/usr/sbin/networksetup")
+            .args(["-setdnsservers", &service, &target_ip])
+            .status();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn restore_macos_tun_dns(st: &mut RouteState) {
+        if st.saved_dns.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut st.saved_dns);
+        for (service, orig_servers) in entries {
+            let mut cmd = Command::new("/usr/sbin/networksetup");
+            cmd.args(["-setdnsservers", &service]);
+            if orig_servers.is_empty() {
+                cmd.arg("Empty");
+            } else {
+                for ip in &orig_servers {
+                    cmd.arg(ip);
+                }
+            }
+            let _ = cmd.status();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn flush_dns_cache() {
         let _ = thread::Builder::new()
             .name("sing-tun-dnsflush".into())
             .spawn(|| {
-                let _ = Command::new("dscacheutil").arg("-flushcache").status();
+                let _ = Command::new("/usr/bin/dscacheutil").arg("-flushcache").status();
+                let _ = Command::new("/usr/bin/killall")
+                    .args(["-HUP", "mDNSResponder"])
+                    .status();
             });
     }
 
